@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "System Telemetry Job Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "global",
+    "jobs"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "global": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scheduler_resolution_ms": {
+          "type": "integer",
+          "minimum": 25,
+          "maximum": 5000
+        },
+        "config_reload_interval_ms": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 3600000
+        },
+        "worker_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "cache_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lock_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nvme_devices": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "nvme_device": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nvme_sysfs_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lact_socket": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpu_sensor_chip": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpu_sensor_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpu_utilization_sample_ms": {
+          "type": "integer",
+          "minimum": 25,
+          "maximum": 1000
+        },
+        "network_include_mac": {
+          "type": "boolean"
+        },
+        "network_include_wifi_identity": {
+          "type": "boolean"
+        },
+        "network_include_ip_addresses": {
+          "type": "boolean"
+        },
+        "vaapi_device": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "jobs": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "function",
+          "interval_ms",
+          "timeout_ms"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "function": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"
+          },
+          "interval_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 86400000
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 120000
+          }
+        }
+      }
+    }
+  }
+}
