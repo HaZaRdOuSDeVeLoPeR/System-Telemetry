@@ -6,7 +6,7 @@ The collector centralizes collection: consumers read the cache instead of indepe
 
 ## Features
 
-- Static and dynamic CPU telemetry, including identity, cache topology, utilization, frequency, and explicitly configured sensor readings
+- Static and dynamic CPU telemetry, including identity, cache topology, utilization, frequency, and explicitly configured temperature, voltage, and power sensors
 - GPU telemetry through the optional [LACT](https://github.com/ilya-zlobintsev/LACT) daemon
 - RAM and swap usage
 - NVMe temperature and SMART health

@@ -81,6 +81,26 @@ class CacheTests(unittest.TestCase):
             telemetry.validate_config(config)
 
 
+    def test_cpu_sampling_intervals_are_validated(self):
+        config_path = (
+            Path(__file__).resolve().parents[1]
+            / "installables/configs/telemetry-config.json"
+        )
+        base = json.loads(config_path.read_text())
+        for key in ("cpu_utilization_sample_ms", "cpu_power_sample_ms"):
+            config = copy.deepcopy(base)
+            config["global"][key] = 24
+            with self.subTest(key=key, value=24):
+                with self.assertRaisesRegex(ValueError, f"global.{key}"):
+                    telemetry.validate_config(config)
+
+            config = copy.deepcopy(base)
+            config["global"][key] = 1001
+            with self.subTest(key=key, value=1001):
+                with self.assertRaisesRegex(ValueError, f"global.{key}"):
+                    telemetry.validate_config(config)
+
+
 class CliTests(unittest.TestCase):
     def test_list_jobs_shows_unconfigured_registered_functions(self):
         project = Path(__file__).resolve().parents[1]
@@ -166,82 +186,192 @@ class CpuSensorTests(unittest.TestCase):
         self.assertIn("sensors unavailable",
                       result["cpu.sensor_status"]["value"]["temperature"]["error"])
 
-    def test_energy_counter_is_converted_to_average_watts(self):
+    def test_utilization_and_energy_sampling_run_concurrently(self):
         settings = {
             "timeout_ms": 1000,
             "cpu_utilization_sample_ms": 500,
+            "cpu_power_sample_ms": 500,
             "cpu_sensors": {
                 "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}
             },
-            "_previous_cpu_energy": {
-                "sensor": "chip.Es0.energy_input", "unit": "J", "value": 1000.0,
-                "timestamp_monotonic": 10.0,
+        }
+        both_started = threading.Barrier(2)
+        snapshots = [
+            {"chip": {"Es0": {"energy_input": 1000.0}}},
+            {"chip": {"Es0": {"energy_input": 1001.0}}},
+        ]
+        snapshot_lock = threading.Lock()
+        snapshot_index = {"value": 0}
+
+        def utilization_sampler(sample_ms):
+            both_started.wait(timeout=2)
+            return 15.0
+
+        def sensor_sampler(timeout_ms):
+            # The first sensor read must overlap the utilization sampler. If the
+            # collector runs the samplers sequentially, this barrier times out.
+            with snapshot_lock:
+                index = snapshot_index["value"]
+                snapshot_index["value"] += 1
+            if index == 0:
+                both_started.wait(timeout=2)
+            return snapshots[index]
+
+        with patch.object(cpu, "_collect_utilization", side_effect=utilization_sampler), \
+             patch.object(cpu, "_collect_current_frequency", return_value=4000.0), \
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=sensor_sampler), \
+             patch.object(cpu.time, "sleep"):
+            result = cpu.collect_dynamic(settings)
+
+        self.assertEqual(result["cpu.utilization_pct"]["value"], 15.0)
+        self.assertEqual(result["cpu.power_w"]["value"] is not None, True)
+        self.assertEqual(snapshot_index["value"], 2)
+
+    def test_energy_counter_is_converted_using_configured_sample_interval(self):
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_utilization_sample_ms": 500,
+            "cpu_power_sample_ms": 500,
+            "cpu_sensors": {
+                "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}
             },
         }
-        snapshot = {"chip": {"Es0": {"energy_input": 3000.0}}}
+        first = {"chip": {"Es0": {"energy_input": 1000.0}}}
+        second = {"chip": {"Es0": {"energy_input": 3000.0}}}
         with patch.object(cpu, "_collect_utilization", return_value=10.0), \
              patch.object(cpu, "_collect_current_frequency", return_value=4000.0), \
-             patch.object(cpu, "_read_sensor_snapshot", return_value=snapshot), \
-             patch.object(cpu.time, "monotonic", return_value=15.0):
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=[first, second]) as read_sensors, \
+             patch.object(cpu.time, "sleep") as sleep, \
+             patch.object(cpu.time, "monotonic", side_effect=[10.0, 10.5]):
             result = cpu.collect_dynamic(settings)
-        self.assertEqual(result["cpu.power_w"]["value"], 400.0)
-        self.assertEqual(result["cpu.sensor_status"]["value"]["power"]["calculation_status"], "calculated")
-        self.assertEqual(result["_cpu_energy_state"]["value"], 3000.0)
-        self.assertEqual(result["_cpu_energy_state"]["timestamp_monotonic"], 15.0)
 
-    def test_first_energy_sample_waits_for_baseline(self):
-        settings = {
-            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
-            "cpu_sensors": {"power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}},
-        }
-        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
-             patch.object(cpu, "_collect_current_frequency", return_value=None), \
-             patch.object(cpu, "_read_sensor_snapshot", return_value={"chip": {"Es0": {"energy_input": 2000.0}}}), \
-             patch.object(cpu.time, "monotonic", return_value=20.0):
-            result = cpu.collect_dynamic(settings)
-        self.assertIsNone(result["cpu.power_w"]["value"])
-        self.assertTrue(result["cpu.sensor_status"]["value"]["power"]["available"])
-        self.assertEqual(result["cpu.sensor_status"]["value"]["power"]["calculation_status"], "waiting_for_baseline")
-
-    def test_energy_counter_decrease_resets_baseline(self):
-        settings = {
-            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
-            "cpu_sensors": {"power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "kJ"}},
-            "_previous_cpu_energy": {"sensor": "chip.Es0.energy_input", "unit": "kJ", "value": 5.0, "timestamp_monotonic": 10.0},
-        }
-        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
-             patch.object(cpu, "_collect_current_frequency", return_value=None), \
-             patch.object(cpu, "_read_sensor_snapshot", return_value={"chip": {"Es0": {"energy_input": 1.0}}}), \
-             patch.object(cpu.time, "monotonic", return_value=12.0):
-            result = cpu.collect_dynamic(settings)
-        self.assertIsNone(result["cpu.power_w"]["value"])
-        self.assertEqual(result["cpu.sensor_status"]["value"]["power"]["calculation_status"], "counter_reset")
-        self.assertEqual(result["_cpu_energy_state"]["value"], 1.0)
-
-    def test_missing_energy_sample_invalidates_previous_baseline(self):
-        settings = {
-            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
-            "cpu_sensors": {"power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}},
-            "_previous_cpu_energy": {"sensor": "chip.Es0.energy_input", "unit": "J", "value": 1000.0, "timestamp_monotonic": 10.0},
-        }
-        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
-             patch.object(cpu, "_collect_current_frequency", return_value=None), \
-             patch.object(cpu, "_read_sensor_snapshot", return_value={}):
-            result = cpu.collect_dynamic(settings)
-        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertEqual(result["cpu.power_w"]["value"], 4000.0)
+        power_status = result["cpu.sensor_status"]["value"]["power"]
+        self.assertEqual(power_status["calculation_status"], "calculated")
+        self.assertEqual(power_status["sample_interval_ms"], 500.0)
+        self.assertEqual(read_sensors.call_count, 2)
+        sleep.assert_called_once_with(0.5)
         self.assertNotIn("_cpu_energy_state", result)
-        self.assertFalse(result["cpu.sensor_status"]["value"]["power"]["available"])
 
-    def test_wattage_sensor_is_converted_directly(self):
+    def test_energy_counter_decrease_between_samples_is_reported(self):
         settings = {
-            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
-            "cpu_sensors": {"power": {"sensor": "chip.label.power_input", "sensor-type": "wattage", "unit": "mW"}},
+            "timeout_ms": 1000,
+            "cpu_power_sample_ms": 500,
+            "cpu_sensors": {
+                "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "kJ"}
+            },
+        }
+        first = {"chip": {"Es0": {"energy_input": 5.0}}}
+        second = {"chip": {"Es0": {"energy_input": 1.0}}}
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=[first, second]), \
+             patch.object(cpu.time, "sleep"), \
+             patch.object(cpu.time, "monotonic", side_effect=[10.0, 10.5]):
+            result = cpu.collect_dynamic(settings)
+
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertEqual(
+            result["cpu.sensor_status"]["value"]["power"]["calculation_status"],
+            "counter_reset",
+        )
+
+    def test_missing_second_energy_sample_does_not_publish_power(self):
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_power_sample_ms": 500,
+            "cpu_sensors": {
+                "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}
+            },
+        }
+        first = {"chip": {"Es0": {"energy_input": 1000.0}}}
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=[first, {}]), \
+             patch.object(cpu.time, "sleep"), \
+             patch.object(cpu.time, "monotonic", side_effect=[10.0, 10.5]):
+            result = cpu.collect_dynamic(settings)
+
+        power_status = result["cpu.sensor_status"]["value"]["power"]
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertFalse(power_status["available"])
+        self.assertEqual(power_status["calculation_status"], "unavailable")
+        self.assertEqual(power_status["error"], "second energy sample was unavailable")
+
+    def test_second_energy_read_failure_preserves_other_sensor_metrics(self):
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_power_sample_ms": 250,
+            "cpu_sensors": {
+                "temperature": "chip.CPU.temp1_input",
+                "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"},
+            },
+        }
+        first = {
+            "chip": {
+                "CPU": {"temp1_input": 61.0},
+                "Es0": {"energy_input": 1000.0},
+            }
         }
         with patch.object(cpu, "_collect_utilization", return_value=1.0), \
              patch.object(cpu, "_collect_current_frequency", return_value=None), \
-             patch.object(cpu, "_read_sensor_snapshot", return_value={"chip": {"label": {"power_input": 125000.0}}}):
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=[first, RuntimeError("second read failed")]), \
+             patch.object(cpu.time, "sleep") as sleep, \
+             patch.object(cpu.time, "monotonic", return_value=10.0):
             result = cpu.collect_dynamic(settings)
+
+        self.assertEqual(result["cpu.temperature_c"]["value"], 61.0)
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertIn(
+            "second read failed",
+            result["cpu.sensor_status"]["value"]["power"]["error"],
+        )
+        self.assertTrue(result["cpu.sensor_status"]["value"]["temperature"]["available"])
+        sleep.assert_called_once_with(0.25)
+
+    def test_energy_sample_interval_must_be_positive(self):
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_power_sample_ms": 500,
+            "cpu_sensors": {
+                "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}
+            },
+        }
+        snapshot = {"chip": {"Es0": {"energy_input": 1000.0}}}
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=[snapshot, snapshot]), \
+             patch.object(cpu.time, "sleep"), \
+             patch.object(cpu.time, "monotonic", side_effect=[10.0, 10.0]):
+            result = cpu.collect_dynamic(settings)
+
+        power_status = result["cpu.sensor_status"]["value"]["power"]
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertEqual(power_status["calculation_status"], "invalid_interval")
+
+    def test_wattage_sensor_is_converted_directly_without_sampling_delay(self):
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_power_sample_ms": 500,
+            "cpu_sensors": {
+                "power": {"sensor": "chip.label.power_input", "sensor-type": "wattage", "unit": "mW"}
+            },
+        }
+        snapshot = {"chip": {"label": {"power_input": 125000.0}}}
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value=snapshot) as read_sensors, \
+             patch.object(cpu.time, "sleep") as sleep:
+            result = cpu.collect_dynamic(settings)
+
         self.assertEqual(result["cpu.power_w"]["value"], 125.0)
+        read_sensors.assert_called_once_with(1000)
+        sleep.assert_not_called()
+        power_status = result["cpu.sensor_status"]["value"]["power"]
+        self.assertEqual(power_status["calculation_status"], "direct")
+        self.assertTrue(power_status["available"])
+        self.assertIsNone(power_status["error"])
+        self.assertNotIn("sample_interval_ms", power_status)
         self.assertNotIn("_cpu_energy_state", result)
 
     def test_static_reports_generic_cpu_information_and_cache_sizes(self):

@@ -1,11 +1,13 @@
 # Changelog
 
-## 2.4.0 - Released Tuesday 08 December 2026 04:26:03 PM IST
+## 2.4.0 - Tuesday 08 December 2026 05:33:12 PM IST
 
 - Replace the separate CPU temperature, utilization, and cache-size jobs with `cpu_static` and `cpu_dynamic`.
 - Add generic CPU identity, topology, cache-capacity, frequency-limit, current-frequency, and utilization metrics.
 - Make CPU temperature, voltage, and power sensor readings explicitly configurable by exact lm-sensors identifiers; remove automatic chip/label guessing.
 - Support explicitly typed CPU power sources: convert configured energy counters to average watts using consecutive samples, or normalize instantaneous wattage readings using the configured unit.
+- Add `cpu_power_sample_ms` so energy-based power uses two readings from one configured sampling window, independently of the `cpu_dynamic` publication interval.
+- Run CPU utilization and configured sensor sampling concurrently in lightweight threads, avoiding additive sampling delays.
 - Add configuration format version 2 with validation for typed CPU power sensor definitions.
 - Omit unconfigured optional CPU sensor metrics and remove their old cache records after a successful configuration change.
 - Keep generic `sensors_readings` independent and optionally disable it to avoid its separate `sensors -j` invocation.

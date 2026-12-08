@@ -10,6 +10,7 @@
     "nvme_sysfs_name": "auto",
     "lact_socket": "/run/lactd.sock",
     "cpu_utilization_sample_ms": 500,
+    "cpu_power_sample_ms": 500,
     "network_include_mac": false,
     "network_include_wifi_identity": false,
     "network_include_ip_addresses": true,

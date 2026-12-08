@@ -492,7 +492,8 @@ The supplied configuration uses the following global settings:
 | `lact_socket` | `/run/lactd.sock` | LACT daemon Unix socket |
 | `nvme_sysfs_name` | `auto` | NVMe controller name used to locate the temperature sensor |
 | `cpu_sensors` | `{}` | Optional exact lm-sensors identifiers for CPU temperature and voltage, plus a typed power-source definition |
-| `cpu_utilization_sample_ms` | `500` | Sampling interval between `/proc/stat` reads |
+| `cpu_utilization_sample_ms` | `500` | Time between the two `/proc/stat` reads used for one utilization sample |
+| `cpu_power_sample_ms` | `500` | Time between the two `sensors -j` reads used to calculate average power from an energy counter |
 | `network_include_mac` | `false` | Include interface MAC addresses |
 | `network_include_wifi_identity` | `false` | Include Wi-Fi SSID/BSSID |
 | `network_include_ip_addresses` | `true` | Include local IP addresses |
@@ -506,6 +507,7 @@ The scheduler settings have these accepted ranges:
 | `config_reload_interval_ms` | 500–3600000 |
 | `worker_count` | 1–64 |
 | `cpu_utilization_sample_ms` | 25–1000 |
+| `cpu_power_sample_ms` | 25–1000 |
 
 The `cpu_sensors` object accepts only the optional aliases
 `temperature`, `voltage`, and `power`. Temperature and voltage values are the
@@ -751,11 +753,15 @@ For power, `sensor-type` controls interpretation:
 
 - `wattage`: the sensor already reports power; `unit` is converted directly
 to watts.
-- `energy`: the sensor reports a cumulative energy counter. The collector
-  calculates average power from consecutive readings using a monotonic time
-  interval. The first reading establishes a baseline and publishes `null`.
-  Counter decreases, missing samples, and invalid intervals reset the
-  baseline rather than producing a misleading value.
+- `energy`: the sensor reports a cumulative energy counter. During each
+  `cpu_dynamic` execution, the collector reads the counter, waits for
+  `cpu_power_sample_ms`, and reads it again. It calculates average power from
+  that pair using the actual monotonic elapsed time. A valid pair produces a
+  value immediately; no baseline is carried between scheduler executions.
+  Counter decreases, missing readings, and invalid intervals produce a null
+  power value for that collection. For successful energy samples,
+  `cpu.sensor_status.power.sample_interval_ms` reports the actual measured
+  interval.
 
 Supported energy units are `uJ`, `mJ`, `J`, `kJ`, `Wh`, and `kWh`.
 Supported wattage units are `uW`, `mW`, `W`, and `kW`. Unit symbols are
@@ -764,8 +770,19 @@ case-sensitive. The configured unit must match the numeric unit returned by
 All published `cpu.power_w` values are normalized to watts.
 
 The `cpu_utilization_sample_ms` setting controls the time between the
-two `/proc/stat` samples (500 ms by default). Utilization is system-wide,
-not a per-core breakdown.
+two `/proc/stat` samples (500 ms by default). The independent
+`cpu_power_sample_ms` setting controls the delay between the two energy-counter
+snapshots used for one average-power calculation (also 500 ms by default).
+These are measurement windows inside a `cpu_dynamic` execution, not scheduler
+publication intervals: `jobs.cpu_dynamic.interval_ms` still controls how often
+the resulting CPU metrics are published. Instantaneous wattage sensors are
+read once and do not use `cpu_power_sample_ms`. The utilization sampler and
+sensor sampler run concurrently in lightweight threads, so their measurement
+windows overlap; execution time is governed by the longer window plus
+sensor-command execution time, rather than the sum of both windows.
+`cpu_dynamic.timeout_ms` must allow for the longer measurement window plus
+sensor-command execution time. Utilization is system-wide, not a per-core
+breakdown.
 
 **Configuring CPU sensors**
 
@@ -802,9 +819,15 @@ source unit explicitly. An energy counter such as `energy*_input` must use
 `sensor-type: "energy"`; an instantaneous power source must use
 `sensor-type: "wattage"`. Both produce `cpu.power_w` in watts.
 
-When at least one CPU sensor is configured, `cpu_dynamic` invokes
-`sensors -j` to obtain those readings. The independent `sensors_readings`
-job also invokes `sensors -j` and exposes all numeric input readings.
+When CPU sensors are configured, `cpu_dynamic` invokes `sensors -j` to
+obtain those readings. It takes one snapshot for temperature, voltage, and
+instantaneous wattage sensors; an energy-based power source requires two
+snapshots separated by `cpu_power_sample_ms`. Sensor sampling runs in parallel
+with CPU utilization sampling using a lightweight thread; no extra helper
+process is spawned for the sampling coordination. The existing `sensors -j`
+command remains the source of configured sensor readings. The independent
+`sensors_readings` job also invokes `sensors -j` and exposes all numeric input
+readings.
 Users who do not need the generic catalogue can set
 `jobs.sensors_readings.enabled` to `false` to avoid that separate
 collection. CPU sensor collection remains active for configured metrics.
@@ -1510,10 +1533,10 @@ jq '.metrics["cpu.sensor_status"].value' \
 Copy the complete identifier from `sensors.readings` into the matching
 `global.cpu_sensors` setting. For power sources, configure the `sensor`,
 `sensor-type`, and `unit` explicitly. An energy counter is converted to
-average watts using consecutive samples; a wattage source is converted
-straight to watts. A wrong unit or type can produce incorrect results, so
-verify the source's documented unit. If no CPU sensors are configured,
-`cpu_dynamic` does not invoke `sensors -j`.
+average watts from two readings separated by `global.cpu_power_sample_ms`;
+a wattage source is converted directly from one reading. A wrong unit or
+type can produce incorrect results, so verify the source's documented unit.
+If no CPU sensors are configured, `cpu_dynamic` does not invoke `sensors -j`.
 
 ### GPU metrics are stale or null
 

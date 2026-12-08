@@ -10,6 +10,7 @@ import platform
 import re
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .common import metric
@@ -198,132 +199,173 @@ def _flatten_sensor_snapshot(data):
     return flatten_readings(data)
 
 
-def _power_watts(value, power_config, previous, sample_time):
-    """Convert one configured power-source reading to watts.
+def _power_watts(first_value, second_value, power_config, elapsed, sample_error=None):
+    """Convert a sampled power source to watts.
 
-    Energy counters need a previous sample. The returned state is private
-    scheduler metadata and is removed before the public cache is committed.
+    Instantaneous wattage sensors need one reading. Energy counters need two
+    readings separated by the configured sampling window.
     """
     sensor_id = power_config["sensor"]
     sensor_type = power_config["sensor-type"]
     unit = power_config["unit"]
-    next_state = None
     status = {
         "sensor": sensor_id,
         "sensor_type": sensor_type,
         "unit": unit,
-        "available": value is not None,
+        "available": second_value is not None,
         "error": None,
     }
-    if value is None:
+
+    if sample_error:
         status["calculation_status"] = "unavailable"
-        return None, status, next_state
+        status["error"] = sample_error
+        return None, status
 
     if sensor_type == "wattage":
-        watts = value * POWER_TO_WATTS[unit]
+        if second_value is None:
+            status["calculation_status"] = "unavailable"
+            status["error"] = "configured wattage sensor was not present in the lm-sensors snapshot"
+            return None, status
+        watts = second_value * POWER_TO_WATTS[unit]
         if not math.isfinite(watts):
             status["calculation_status"] = "invalid_reading"
             status["error"] = "converted wattage is not finite"
-            return None, status, next_state
+            return None, status
         status["calculation_status"] = "direct"
-        return round(watts, 2), status, next_state
+        return round(watts, 2), status
 
-    # energy: calculate average power across the interval between two
-    # successful readings of the same explicitly configured sensor.
-    next_state = {
-        "sensor": sensor_id,
-        "unit": unit,
-        "value": value,
-        "timestamp_monotonic": sample_time,
-    }
-    status["calculation_status"] = "waiting_for_baseline"
-    if not isinstance(previous, dict):
-        return None, status, next_state
-    if previous.get("sensor") != sensor_id or previous.get("unit") != unit:
-        return None, status, next_state
+    if first_value is None or second_value is None:
+        status["calculation_status"] = "unavailable"
+        status["error"] = (
+            "first energy sample was unavailable" if first_value is None
+            else "second energy sample was unavailable"
+        )
+        return None, status
 
-    old_value = previous.get("value")
-    old_time = previous.get("timestamp_monotonic")
-    if (not isinstance(old_value, (int, float)) or isinstance(old_value, bool)
-            or not isinstance(old_time, (int, float)) or isinstance(old_time, bool)):
-        return None, status, next_state
-    elapsed = sample_time - old_time
-    delta = value - old_value
-    if elapsed <= 0:
+    if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or elapsed <= 0:
         status["calculation_status"] = "invalid_interval"
-        status["error"] = "energy sample interval must be positive; baseline reset"
-        return None, status, next_state
+        status["error"] = "energy sample interval must be positive"
+        return None, status
+
+    status["sample_interval_ms"] = round(elapsed * 1000.0, 3)
+    delta = second_value - first_value
     if delta < 0:
         status["calculation_status"] = "counter_reset"
-        status["error"] = "energy counter decreased; baseline reset"
-        return None, status, next_state
+        status["error"] = "energy counter decreased between samples"
+        return None, status
 
     watts = (delta * ENERGY_TO_JOULES[unit]) / elapsed
     if not math.isfinite(watts):
         status["calculation_status"] = "invalid_reading"
         status["error"] = "calculated wattage is not finite"
-        return None, status, next_state
+        return None, status
     status["calculation_status"] = "calculated"
-    return round(watts, 2), status, next_state
+    return round(watts, 2), status
+
+
+def _collect_configured_sensor_metrics(configured, settings):
+    """Collect configured CPU sensor metrics independently of CPU utilization."""
+    result = {}
+    status = {}
+    timeout_ms = settings["timeout_ms"]
+    power_config = configured.get("power")
+    energy_power = (
+        isinstance(power_config, dict)
+        and power_config.get("sensor-type") == "energy"
+    )
+
+    first_readings = {}
+    first_sample_time = None
+    first_error = None
+    try:
+        first_readings = _flatten_sensor_snapshot(_read_sensor_snapshot(timeout_ms))
+        first_sample_time = time.monotonic()
+    except Exception as exc:
+        first_error = f"{type(exc).__name__}: {exc}"
+
+    second_readings = first_readings
+    second_sample_time = first_sample_time
+    second_error = None
+
+    # Only cumulative energy sources need a second snapshot and sampling delay.
+    # Instantaneous wattage sources use the first snapshot directly.
+    if energy_power and first_error is None:
+        sample_ms = max(25, min(int(settings.get("cpu_power_sample_ms", 500)), 1000))
+        time.sleep(sample_ms / 1000.0)
+        try:
+            second_readings = _flatten_sensor_snapshot(_read_sensor_snapshot(timeout_ms))
+            second_sample_time = time.monotonic()
+        except Exception as exc:
+            second_error = f"{type(exc).__name__}: {exc}"
+
+    # Prefer the freshest successful snapshot. Preserve the first snapshot for
+    # temperature/voltage if the second energy-counter read fails.
+    sensor_readings = second_readings if second_error is None else first_readings
+    sensor_error = first_error
+
+    for alias, sensor_config in configured.items():
+        metric_id, unit = SENSOR_METRICS[alias]
+        sensor_id = sensor_config["sensor"] if alias == "power" else sensor_config
+
+        if alias == "power":
+            if energy_power:
+                first_value = first_readings.get(sensor_id) if first_error is None else None
+                second_value = second_readings.get(sensor_id) if second_error is None else None
+                sample_error = first_error or second_error
+                elapsed = (
+                    second_sample_time - first_sample_time
+                    if first_sample_time is not None and second_sample_time is not None
+                    else None
+                )
+                watts, power_status = _power_watts(
+                    first_value, second_value, sensor_config, elapsed, sample_error
+                )
+            else:
+                value = sensor_readings.get(sensor_id)
+                watts, power_status = _power_watts(
+                    None, value, sensor_config, 0, sensor_error
+                )
+            result[metric_id] = metric(watts, unit)
+            status[alias] = power_status
+        else:
+            value = sensor_readings.get(sensor_id)
+            error = sensor_error
+            if error is None and value is None:
+                error = "configured sensor identifier was not present in the lm-sensors snapshot"
+            result[metric_id] = metric(round(value, 2) if value is not None else None, unit)
+            status[alias] = {
+                "sensor": sensor_id,
+                "available": value is not None,
+                "error": error,
+            }
+
+    return result, status
 
 
 def collect_dynamic(settings):
-    utilization = _collect_utilization(settings.get("cpu_utilization_sample_ms", 500))
     result = {
-        "cpu.utilization_pct": metric(utilization, "%"),
         "cpu.frequency_mhz": metric(_collect_current_frequency(), "MHz"),
     }
     configured = settings.get("cpu_sensors", {})
-    status = {}
-    energy_state = None
+
     if configured:
-        try:
-            readings = _flatten_sensor_snapshot(_read_sensor_snapshot(settings["timeout_ms"]))
-            sensor_sample_time = time.monotonic()
-            snapshot_error = None
-        except Exception as exc:
-            readings = {}
-            sensor_sample_time = None
-            snapshot_error = f"{type(exc).__name__}: {exc}"
+        # The scheduler already runs this collector in a worker thread. Use two
+        # lightweight child threads so the independent utilization and sensor
+        # sampling windows overlap rather than adding their delays together.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="cpu-sampler") as samplers:
+            utilization_future = samplers.submit(
+                _collect_utilization, settings.get("cpu_utilization_sample_ms", 500)
+            )
+            sensors_future = samplers.submit(
+                _collect_configured_sensor_metrics, configured, settings
+            )
+            utilization = utilization_future.result()
+            sensor_metrics, sensor_status = sensors_future.result()
+        result.update(sensor_metrics)
+    else:
+        utilization = _collect_utilization(settings.get("cpu_utilization_sample_ms", 500))
+        sensor_status = {}
 
-        for alias, sensor_config in configured.items():
-            metric_id, unit = SENSOR_METRICS[alias]
-            if alias == "power":
-                sensor_id = sensor_config["sensor"]
-            else:
-                sensor_id = sensor_config
-            value = readings.get(sensor_id)
-            if snapshot_error:
-                value, error = None, snapshot_error
-            elif value is None:
-                error = "configured sensor identifier was not present in the lm-sensors snapshot"
-            else:
-                error = None
-
-            if alias == "power":
-                if error is None:
-                    watts, power_status, energy_state = _power_watts(
-                        value, sensor_config, settings.get("_previous_cpu_energy"),
-                        sensor_sample_time,
-                    )
-                else:
-                    watts, power_status, energy_state = None, {
-                        "sensor": sensor_id,
-                        "sensor_type": sensor_config["sensor-type"],
-                        "unit": sensor_config["unit"],
-                        "available": False,
-                        "error": error,
-                        "calculation_status": "unavailable",
-                    }, None
-                result[metric_id] = metric(watts, unit)
-                status[alias] = power_status
-            else:
-                result[metric_id] = metric(round(value, 2) if value is not None else None, unit)
-                status[alias] = {"sensor": sensor_id, "available": value is not None, "error": error}
-
-    result["cpu.sensor_status"] = metric(status, "json")
-    # Scheduler-only state: telemetry.py strips this before cache publication.
-    # Omit it when no valid energy baseline was produced (e.g. wattage mode).
-    if energy_state is not None:
-        result["_cpu_energy_state"] = energy_state
+    result["cpu.utilization_pct"] = metric(utilization, "%")
+    result["cpu.sensor_status"] = metric(sensor_status, "json")
     return result

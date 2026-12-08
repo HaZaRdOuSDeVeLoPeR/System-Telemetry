@@ -77,6 +77,8 @@ def validate_config(c):
         ('scheduler_resolution_ms', 100, 25, 5000),
         ('config_reload_interval_ms', 5000, 500, 3600000),
         ('worker_count', 4, 1, 64),
+        ('cpu_utilization_sample_ms', 500, 25, 1000),
+        ('cpu_power_sample_ms', 500, 25, 1000),
     ]:
         value = g.get(key, default)
         if type(value) is not int or not lo <= value <= hi:
@@ -317,7 +319,6 @@ def main():
             raise SystemExit('another telemetry collector holds the lock')
         cache = read_cache(cache_path)
         network_previous = {'value': {}, 'timestamp_epoch': None}
-        cpu_energy_previous = None
         cache['collector'] = {
             'name': 'system-telemetry',
             'version': VERSION,
@@ -346,14 +347,6 @@ def main():
                     try:
                         fresh, new_mtime = load_config(a.config)
                         if new_mtime != mtime:
-                            old_cpu_job = config['jobs'].get('cpu_dynamic', {})
-                            new_cpu_job = fresh['jobs'].get('cpu_dynamic', {})
-                            if (
-                                config['global'].get('cpu_sensors', {}) != fresh['global'].get('cpu_sensors', {})
-                                or old_cpu_job.get('enabled', True) != new_cpu_job.get('enabled', True)
-                                or ('cpu_dynamic' in config['jobs']) != ('cpu_dynamic' in fresh['jobs'])
-                            ):
-                                cpu_energy_previous = None
                             for key in ('worker_count', 'cache_path', 'lock_path'):
                                 if fresh['global'].get(key) != config['global'].get(key):
                                     raise ValueError(f'global.{key} requires service restart')
@@ -395,8 +388,6 @@ def main():
                                 result, start_epoch, end_epoch,
                                 queue_wait_ms, execution_duration_ms
                             ) = future.result()
-                            if state['function'] == 'cpu.collect_dynamic':
-                                cpu_energy_previous = result.pop('_cpu_energy_state', None)
                             commit_job(
                                 cache, jid, state['function'], result,
                                 start_epoch, end_epoch, state['interval_ms'],
@@ -407,8 +398,6 @@ def main():
                                 if isinstance(item, dict) and isinstance(item.get('value'), dict):
                                     network_previous = {'value': item['value'], 'timestamp_epoch': end_epoch}
                         except BaseException as e:
-                            if state['function'] == 'cpu.collect_dynamic':
-                                cpu_energy_previous = None
                             message = f'{type(e).__name__}: {e}'
                             fail_job(cache, jid, state['function'], message, attempted)
                             print(f'{jid} failed: {message}', flush=True)
@@ -421,8 +410,6 @@ def main():
                         continue
 
                     if now >= state['deadline']:
-                        if state['function'] == 'cpu.collect_dynamic':
-                            cpu_energy_previous = None
                         message = f'timed out after {state["timeout_ms"]} ms'
                         state['timed_out'] = True
                         publish_failure(cache, jid, state, message)
@@ -450,8 +437,6 @@ def main():
                         if function_name == 'network.collect_counters':
                             settings['_previous_counters'] = network_previous['value']
                             settings['_previous_timestamp_epoch'] = network_previous['timestamp_epoch']
-                        elif function_name == 'cpu.collect_dynamic':
-                            settings['_previous_cpu_energy'] = cpu_energy_previous
                         submitted_mono = time.monotonic()
                         future = executor.submit(
                             run_collector_timed, function_name, settings, submitted_mono

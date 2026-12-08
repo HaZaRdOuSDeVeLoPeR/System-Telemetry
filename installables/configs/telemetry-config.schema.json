@@ -64,6 +64,11 @@
           "minimum": 25,
           "maximum": 1000
         },
+        "cpu_power_sample_ms": {
+          "type": "integer",
+          "minimum": 25,
+          "maximum": 1000
+        },
         "network_include_mac": {
           "type": "boolean"
         },
