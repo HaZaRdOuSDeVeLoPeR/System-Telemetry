@@ -1,7 +1,10 @@
 from __future__ import annotations
 import conftest
+import copy
 import json
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -38,6 +41,64 @@ class CacheTests(unittest.TestCase):
         self.assertAlmostEqual(execution, 25.0, places=6)
 
 
+    def test_unconfigured_optional_metrics_are_removed_from_cache(self):
+        cache = {"metrics": {
+            "cpu.temperature_c": {"value": 55.0, "unit": "°C", "stale": False}
+        }}
+        result = {
+            "cpu.utilization_pct": {"value": 10.0, "unit": "%"},
+            "cpu.frequency_mhz": {"value": 3500.0, "unit": "MHz"},
+            "cpu.sensor_status": {"value": {}, "unit": "json"},
+        }
+        telemetry.commit_job(
+            cache, "cpu_dynamic", "cpu.collect_dynamic", result,
+            100.0, 101.0, 5000, 0.0, 1.0
+        )
+        self.assertNotIn("cpu.temperature_c", cache["metrics"])
+        self.assertEqual(cache["metrics"]["cpu.utilization_pct"]["value"], 10.0)
+
+    def test_cpu_sensor_config_requires_known_alias_and_nonempty_identifier(self):
+        config = json.loads((Path(__file__).resolve().parents[1] /
+                             "installables/configs/telemetry-config.json").read_text())
+        config = copy.deepcopy(config)
+        config["global"]["cpu_sensors"] = {"unknown": "chip.label.temp1_input"}
+        with self.assertRaisesRegex(ValueError, "unsupported metric aliases"):
+            telemetry.validate_config(config)
+        config["global"]["cpu_sensors"] = {"temperature": " "}
+        with self.assertRaisesRegex(ValueError, "non-empty sensor identifier"):
+            telemetry.validate_config(config)
+        config["global"]["cpu_sensors"] = {
+            "power": {"sensor": "chip.energy", "sensor-type": "energy", "unit": "J"}
+        }
+        telemetry.validate_config(config)
+        config["global"]["cpu_sensors"]["power"]["unit"] = "W"
+        with self.assertRaisesRegex(ValueError, "unit must be one of"):
+            telemetry.validate_config(config)
+        config["global"]["cpu_sensors"] = {
+            "power": {"sensor": "chip.energy", "sensor-type": "watts", "unit": "W"}
+        }
+        with self.assertRaisesRegex(ValueError, "sensor-type must be"):
+            telemetry.validate_config(config)
+
+
+class CliTests(unittest.TestCase):
+    def test_list_jobs_shows_unconfigured_registered_functions(self):
+        project = Path(__file__).resolve().parents[1]
+        config = json.loads((project / "installables/configs/telemetry-config.json").read_text())
+        config["jobs"].pop("sensors_readings")
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(json.dumps(config))
+            completed = subprocess.run(
+                [sys.executable, str(project / "telemetry.py"),
+                 "--config", str(config_path), "--list-jobs"],
+                capture_output=True, text=True, check=True,
+            )
+        self.assertIn("cpu_static", completed.stdout)
+        self.assertIn("Registered functions not configured:", completed.stdout)
+        self.assertIn("sensors.collect_readings", completed.stdout)
+
+
 class NetworkTests(unittest.TestCase):
     @patch.object(network, "_read_counters", return_value={"eth0": {"rx_bytes": 3000, "tx_bytes": 6000}})
     def test_rates_use_in_memory_previous_snapshot(self, _):
@@ -50,13 +111,156 @@ class NetworkTests(unittest.TestCase):
 
 
 class CpuSensorTests(unittest.TestCase):
-    def test_auto_sensor_prefers_cpu_package_temperature(self):
-        data = {
-            "acpitz-acpi-0": {"temp1": {"temp1_input": 30.0}},
-            "coretemp-isa-0000": {"Package id 0": {"temp1_input": 55.5}},
+    def test_dynamic_skips_sensor_query_when_no_sensor_is_configured(self):
+        with patch.object(cpu, "_collect_utilization", return_value=12.5), \
+             patch.object(cpu, "_collect_current_frequency", return_value=4200.0), \
+             patch.object(cpu, "_read_sensor_snapshot") as read_sensors:
+            result = cpu.collect_dynamic({"cpu_sensors": {}, "cpu_utilization_sample_ms": 500})
+        read_sensors.assert_not_called()
+        self.assertEqual(result["cpu.utilization_pct"]["value"], 12.5)
+        self.assertEqual(result["cpu.frequency_mhz"]["value"], 4200.0)
+        self.assertEqual(result["cpu.sensor_status"]["value"], {})
+
+    def test_dynamic_reads_only_exactly_configured_sensor_identifiers(self):
+        snapshot = {
+            "chip-A": {"CPU label": {"temp1_input": 52.25}},
+            "chip-B": {"unrelated": {"temp1_input": 88.0}},
         }
-        value, chip, label = cpu._find_cpu_temperature(data)
-        self.assertEqual((value, chip, label), (55.5, "coretemp-isa-0000", "Package id 0"))
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"temperature": "chip-A.CPU label.temp1_input"},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=20.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=3900.0), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value=snapshot) as read_sensors:
+            result = cpu.collect_dynamic(settings)
+        read_sensors.assert_called_once_with(1000)
+        self.assertEqual(result["cpu.temperature_c"]["value"], 52.25)
+        self.assertEqual(result["cpu.sensor_status"]["value"]["temperature"]["sensor"],
+                         "chip-A.CPU label.temp1_input")
+
+    def test_dynamic_reports_configured_but_missing_sensor_as_null(self):
+        settings = {
+            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"temperature": "missing.chip.sensor.temp1_input"},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value={}):
+            result = cpu.collect_dynamic(settings)
+        self.assertIsNone(result["cpu.temperature_c"]["value"])
+        self.assertFalse(result["cpu.sensor_status"]["value"]["temperature"]["available"])
+
+    def test_sensor_command_failure_does_not_discard_cpu_dynamic_metrics(self):
+        settings = {
+            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"temperature": "chip.label.temp1_input"},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=8.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=3100.0), \
+             patch.object(cpu, "_read_sensor_snapshot", side_effect=RuntimeError("sensors unavailable")):
+            result = cpu.collect_dynamic(settings)
+        self.assertEqual(result["cpu.utilization_pct"]["value"], 8.0)
+        self.assertIsNone(result["cpu.temperature_c"]["value"])
+        self.assertIn("sensors unavailable",
+                      result["cpu.sensor_status"]["value"]["temperature"]["error"])
+
+    def test_energy_counter_is_converted_to_average_watts(self):
+        settings = {
+            "timeout_ms": 1000,
+            "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {
+                "power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}
+            },
+            "_previous_cpu_energy": {
+                "sensor": "chip.Es0.energy_input", "unit": "J", "value": 1000.0,
+                "timestamp_monotonic": 10.0,
+            },
+        }
+        snapshot = {"chip": {"Es0": {"energy_input": 3000.0}}}
+        with patch.object(cpu, "_collect_utilization", return_value=10.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=4000.0), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value=snapshot), \
+             patch.object(cpu.time, "monotonic", return_value=15.0):
+            result = cpu.collect_dynamic(settings)
+        self.assertEqual(result["cpu.power_w"]["value"], 400.0)
+        self.assertEqual(result["cpu.sensor_status"]["value"]["power"]["calculation_status"], "calculated")
+        self.assertEqual(result["_cpu_energy_state"]["value"], 3000.0)
+        self.assertEqual(result["_cpu_energy_state"]["timestamp_monotonic"], 15.0)
+
+    def test_first_energy_sample_waits_for_baseline(self):
+        settings = {
+            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value={"chip": {"Es0": {"energy_input": 2000.0}}}), \
+             patch.object(cpu.time, "monotonic", return_value=20.0):
+            result = cpu.collect_dynamic(settings)
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertTrue(result["cpu.sensor_status"]["value"]["power"]["available"])
+        self.assertEqual(result["cpu.sensor_status"]["value"]["power"]["calculation_status"], "waiting_for_baseline")
+
+    def test_energy_counter_decrease_resets_baseline(self):
+        settings = {
+            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "kJ"}},
+            "_previous_cpu_energy": {"sensor": "chip.Es0.energy_input", "unit": "kJ", "value": 5.0, "timestamp_monotonic": 10.0},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value={"chip": {"Es0": {"energy_input": 1.0}}}), \
+             patch.object(cpu.time, "monotonic", return_value=12.0):
+            result = cpu.collect_dynamic(settings)
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertEqual(result["cpu.sensor_status"]["value"]["power"]["calculation_status"], "counter_reset")
+        self.assertEqual(result["_cpu_energy_state"]["value"], 1.0)
+
+    def test_missing_energy_sample_invalidates_previous_baseline(self):
+        settings = {
+            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"power": {"sensor": "chip.Es0.energy_input", "sensor-type": "energy", "unit": "J"}},
+            "_previous_cpu_energy": {"sensor": "chip.Es0.energy_input", "unit": "J", "value": 1000.0, "timestamp_monotonic": 10.0},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value={}):
+            result = cpu.collect_dynamic(settings)
+        self.assertIsNone(result["cpu.power_w"]["value"])
+        self.assertNotIn("_cpu_energy_state", result)
+        self.assertFalse(result["cpu.sensor_status"]["value"]["power"]["available"])
+
+    def test_wattage_sensor_is_converted_directly(self):
+        settings = {
+            "timeout_ms": 1000, "cpu_utilization_sample_ms": 500,
+            "cpu_sensors": {"power": {"sensor": "chip.label.power_input", "sensor-type": "wattage", "unit": "mW"}},
+        }
+        with patch.object(cpu, "_collect_utilization", return_value=1.0), \
+             patch.object(cpu, "_collect_current_frequency", return_value=None), \
+             patch.object(cpu, "_read_sensor_snapshot", return_value={"chip": {"label": {"power_input": 125000.0}}}):
+            result = cpu.collect_dynamic(settings)
+        self.assertEqual(result["cpu.power_w"]["value"], 125.0)
+        self.assertNotIn("_cpu_energy_state", result)
+
+    def test_static_reports_generic_cpu_information_and_cache_sizes(self):
+        records = [
+            {"model name": "Example CPU", "vendor_id": "ExampleVendor",
+             "physical id": "0", "core id": "0", "cpu family": "6",
+             "model": "1", "stepping": "2", "microcode": "0x123"},
+            {"model name": "Example CPU", "vendor_id": "ExampleVendor",
+             "physical id": "0", "core id": "1"},
+        ]
+        with patch.object(cpu, "_read_cpuinfo", return_value=records), \
+             patch.object(cpu, "_collect_cache_totals", return_value={1: 65536, 2: 524288, 3: 8388608}), \
+             patch.object(cpu, "_collect_topology", return_value=(None, None)), \
+             patch.object(cpu, "_collect_frequency_limits", return_value=(800.0, 5000.0)):
+            result = cpu.collect_static({})
+        self.assertEqual(result["cpu.name"]["value"], "Example CPU")
+        self.assertEqual(result["cpu.logical_cores"]["value"], 2)
+        self.assertEqual(result["cpu.physical_cores"]["value"], 2)
+        self.assertEqual(result["cpu.cache_l3_bytes"]["value"], 8388608)
 
 
 class GpuTests(unittest.TestCase):

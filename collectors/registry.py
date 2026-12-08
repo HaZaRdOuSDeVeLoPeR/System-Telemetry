@@ -1,9 +1,8 @@
 from . import cpu, gpu, memory, nvme, graphics, network, sensors
 
 FUNCTIONS = {
-    'cpu.collect_temperature': cpu.collect_temperature,
-    'cpu.collect_utilization': cpu.collect_utilization,
-    'cpu.collect_cache_sizes': cpu.collect_cache_sizes,
+    'cpu.collect_static': cpu.collect_static,
+    'cpu.collect_dynamic': cpu.collect_dynamic,
     'gpu.collect_dynamic': gpu.collect_dynamic,
     'gpu.collect_static': gpu.collect_static,
     'memory.collect_dynamic': memory.collect_dynamic,
@@ -22,10 +21,16 @@ FUNCTIONS = {
 }
 
 OUTPUTS = {
-    'cpu.collect_temperature': {'cpu.temperature_c': '°C'},
-    'cpu.collect_utilization': {'cpu.utilization_pct': '%'},
-    'cpu.collect_cache_sizes': {
+    'cpu.collect_static': {
+        'cpu.name': 'text', 'cpu.vendor': 'text', 'cpu.architecture': 'text',
+        'cpu.logical_cores': 'count', 'cpu.physical_cores': 'count', 'cpu.sockets': 'count',
+        'cpu.family': 'text', 'cpu.model': 'text', 'cpu.stepping': 'text', 'cpu.microcode': 'text',
         'cpu.cache_l1_bytes': 'bytes', 'cpu.cache_l2_bytes': 'bytes', 'cpu.cache_l3_bytes': 'bytes',
+        'cpu.frequency_min_mhz': 'MHz', 'cpu.frequency_max_mhz': 'MHz',
+    },
+    'cpu.collect_dynamic': {
+        'cpu.utilization_pct': '%', 'cpu.frequency_mhz': 'MHz', 'cpu.sensor_status': 'json',
+        'cpu.temperature_c': '°C', 'cpu.voltage_v': 'V', 'cpu.power_w': 'W',
     },
     'gpu.collect_dynamic': {
         'gpu.temperature_c': '°C', 'gpu.utilization_pct': '%', 'gpu.vram_used_mib': 'MiB',
@@ -64,4 +69,13 @@ OUTPUTS = {
     'network.collect_addressing': {'network.addressing': 'json'},
     'network.collect_wifi': {'network.wifi': 'json'},
     'network.collect_public_ip': {'network.public_ipv4': 'text', 'network.public_ipv6': 'text'},
+}
+
+
+# These outputs are valid only when their corresponding optional sensor is
+# explicitly configured. The collector omits unconfigured sensor metrics.
+OPTIONAL_OUTPUTS = {
+    'cpu.collect_dynamic': {
+        'cpu.temperature_c', 'cpu.voltage_v', 'cpu.power_w',
+    },
 }

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "global": {
     "scheduler_resolution_ms": 1000,
     "config_reload_interval_ms": 60000,
@@ -9,26 +9,25 @@
     "nvme_device": "/dev/nvme0",
     "nvme_sysfs_name": "auto",
     "lact_socket": "/run/lactd.sock",
-    "cpu_sensor_chip": "auto",
-    "cpu_sensor_label": "auto",
     "cpu_utilization_sample_ms": 500,
     "network_include_mac": false,
     "network_include_wifi_identity": false,
     "network_include_ip_addresses": true,
-    "vaapi_device": "/dev/dri/renderD128"
+    "vaapi_device": "/dev/dri/renderD128",
+    "cpu_sensors": {}
   },
   "jobs": {
-    "cpu_temperature": {
+    "cpu_static": {
       "enabled": true,
-      "function": "cpu.collect_temperature",
-      "interval_ms": 10000,
-      "timeout_ms": 1500
+      "function": "cpu.collect_static",
+      "interval_ms": 600000,
+      "timeout_ms": 5000
     },
-    "cpu_utilization": {
+    "cpu_dynamic": {
       "enabled": true,
-      "function": "cpu.collect_utilization",
+      "function": "cpu.collect_dynamic",
       "interval_ms": 5000,
-      "timeout_ms": 1000
+      "timeout_ms": 2500
     },
     "gpu_dynamic": {
       "enabled": true,
@@ -114,16 +113,10 @@
       "interval_ms": 300000,
       "timeout_ms": 8000
     },
-    "cpu_cache_sizes": {
-      "enabled": true,
-      "function": "cpu.collect_cache_sizes",
-      "interval_ms": 600000,
-      "timeout_ms": 5000
-    },
     "sensors_readings": {
       "enabled": true,
       "function": "sensors.collect_readings",
-      "interval_ms": 30000,
+      "interval_ms": 5000,
       "timeout_ms": 2500
     }
   }

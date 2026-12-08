@@ -10,7 +10,7 @@
   ],
   "properties": {
     "version": {
-      "const": 1
+      "const": 2
     },
     "global": {
       "type": "object",
@@ -59,14 +59,6 @@
           "type": "string",
           "minLength": 1
         },
-        "cpu_sensor_chip": {
-          "type": "string",
-          "minLength": 1
-        },
-        "cpu_sensor_label": {
-          "type": "string",
-          "minLength": 1
-        },
         "cpu_utilization_sample_ms": {
           "type": "integer",
           "minimum": 25,
@@ -84,6 +76,45 @@
         "vaapi_device": {
           "type": "string",
           "minLength": 1
+        },
+        "cpu_sensors": {
+          "type": "object",
+          "description": "Exact lm-sensors identifiers mapped to optional CPU telemetry metrics.",
+          "additionalProperties": false,
+          "properties": {
+            "temperature": {
+              "type": "string",
+              "minLength": 1
+            },
+            "voltage": {
+              "type": "string",
+              "minLength": 1
+            },
+            "power": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["sensor", "sensor-type", "unit"],
+                  "properties": {
+                    "sensor": {"type": "string", "minLength": 1},
+                    "sensor-type": {"const": "energy"},
+                    "unit": {"enum": ["uJ", "mJ", "J", "kJ", "Wh", "kWh"]}
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["sensor", "sensor-type", "unit"],
+                  "properties": {
+                    "sensor": {"type": "string", "minLength": 1},
+                    "sensor-type": {"const": "wattage"},
+                    "unit": {"enum": ["uW", "mW", "W", "kW"]}
+                  }
+                }
+              ]
+            }
+          }
         }
       }
     },
