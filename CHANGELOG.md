@@ -1,3 +1,9 @@
+## Unreleased
+
+- Expand static GPU telemetry with useful identity, VRAM type/vendor, VBIOS, and power-limit metadata from LACT; optional metadata remains null when unavailable.
+- Move the current GPU power limit to dynamic telemetry; retain supported minimum, maximum, and default limits in static telemetry.
+- Remove the redundant raw GPU device snapshot and narrow supplementary GPU sensors to primary temperature readings.
+
 # Changelog
 
 ## 2.4.0 - Tuesday 08 December 2026 05:33:12 PM IST

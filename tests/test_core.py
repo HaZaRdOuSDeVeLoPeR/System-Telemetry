@@ -415,11 +415,26 @@ class GpuTests(unittest.TestCase):
     def _mock_lact(self, command, args, settings):
         if command == "list_devices":
             return [{"id": "10DE:2684-0000:01:00.0", "name": "GeForce RTX", "device_type": "dedicated"}]
+        if command == "device_info":
+            self.assertEqual(args, {"id": "10DE:2684-0000:01:00.0"})
+            return {
+                "vbios_version": "95.04.3E.08.2A",
+                "drm_info": {
+                    "family_name": "Ada",
+                    "vram_type": "GDDR6x",
+                    "vram_vendor": "Micron",
+                },
+            }
         if command == "device_stats":
             self.assertEqual(args, {"id": "10DE:2684-0000:01:00.0"})
             return {
                 "busy_percent": 42,
-                "temps": {"edge": {"value": 51.5, "primary": True}, "hotspot": {"value": 63.0}},
+                "temps": {
+                    "edge": {"value": 51.5, "primary": True},
+                    "hotspot": {"value": 63.0, "primary": True},
+                    "vram": {"value": 58.0, "primary": True},
+                    "chip": {"value": 55.0, "primary": False},
+                },
                 "clockspeed": {"gpu_clockspeed": 2520, "vram_clockspeed": 10501, "sensors": {"memory": 10501}},
                 "voltage": {"gpu": 1025, "sensors": {"vdd": 1025}},
                 "vram": {"used": 2 * 1024 * 1024, "total": 12 * 1024 * 1024},
@@ -439,14 +454,41 @@ class GpuTests(unittest.TestCase):
         self.assertEqual(result["gpu.fan_speed_pct"]["value"], 50.2)
         self.assertEqual(result["gpu.fan_speed_rpm"]["value"], 1400)
         self.assertEqual(result["gpu.voltage_mv"]["value"], 1025)
-        self.assertIn("hotspot", result["gpu.sensors"]["value"]["10DE:2684-0000:01:00.0"])
+        supplementary = result["gpu.sensors"]["value"]["10DE:2684-0000:01:00.0"]
+        self.assertEqual(supplementary, {
+            "hotspot": {"value": 63.0, "unit": "°C"},
+            "vram": {"value": 58.0, "unit": "°C"},
+        })
+        self.assertEqual(result["gpu.power_limit_w"]["value"], 250.0)
+        self.assertNotIn("gpu.devices", result)
         self.assertIsNone(result["gpu.encoder_utilization_pct"]["value"])
 
     def test_lact_static_metrics(self):
         with self._session_patch():
             result = gpu.collect_static({"timeout_ms": 1000})
+        self.assertEqual(result["gpu.name"]["value"], "GeForce RTX")
+        self.assertEqual(result["gpu.architecture"]["value"], "Ada")
+        self.assertEqual(result["gpu.vbios_version"]["value"], "95.04.3E.08.2A")
         self.assertEqual(result["gpu.vram_total_mib"]["value"], 12)
-        self.assertEqual(result["gpu.power_limit_w"]["value"], 250.0)
+        self.assertEqual(result["gpu.vram_type"]["value"], "GDDR6x")
+        self.assertEqual(result["gpu.vram_vendor"]["value"], "Micron")
+        self.assertNotIn("gpu.power_limit_w", result)
+        self.assertIsNone(result["gpu.power_limit_min_w"]["value"])
+        self.assertIsNone(result["gpu.power_limit_max_w"]["value"])
+        self.assertIsNone(result["gpu.power_limit_default_w"]["value"])
+
+    def test_lact_static_optional_metadata_can_be_unavailable(self):
+        with self._session_patch(), patch.object(gpu, "_device_info", return_value={}):
+            result = gpu.collect_static({"timeout_ms": 1000})
+        self.assertEqual(result["gpu.vram_total_mib"]["value"], 12)
+        self.assertNotIn("gpu.power_limit_w", result)
+        for key in (
+            "gpu.architecture", "gpu.vbios_version",
+            "gpu.vram_type", "gpu.vram_vendor",
+            "gpu.power_limit_min_w", "gpu.power_limit_max_w",
+            "gpu.power_limit_default_w",
+        ):
+            self.assertIsNone(result[key]["value"])
 
     def test_lact_api_error_is_reported(self):
         class BrokenSession:

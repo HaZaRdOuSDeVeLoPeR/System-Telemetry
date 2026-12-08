@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import socket
+from typing import Any
 
 from .common import metric
 
@@ -44,7 +45,7 @@ class _LactSession:
         if self._socket is None or self._reader is None:
             raise RuntimeError("LACT session is not connected")
 
-        request = {"command": command}
+        request: dict[str, Any] = {"command": command}
         if args is not None:
             request["args"] = args
         payload = json.dumps(request, separators=(",", ":")).encode() + b"\n"
@@ -156,30 +157,52 @@ def _device_snapshots(settings):
         return snapshots
 
 
+
+
+def _device_info(session, device_id):
+    """Return optional LACT device metadata without making it job-critical."""
+    try:
+        info = session.request("device_info", {"id": device_id})
+    except (RuntimeError, OSError, TimeoutError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _text_field(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def _primary_device(devices):
     if not devices:
         raise RuntimeError("LACT did not report any GPU devices")
     return next((d for d in devices if str(d.get("device_type", "")).lower() == "dedicated"), devices[0])
 
 
-def _temperature_values(stats):
+def _additional_temperature_values(stats):
+    """Return supplementary primary temperature sensors only.
+
+    The main GPU temperature is published as gpu.temperature_c. Keep other
+    LACT temperature sensors explicitly marked primary (for example hotspot
+    and VRAM temperatures), while excluding per-chip and non-temperature
+    clock/voltage sensor detail.
+    """
     readings = {}
     temps = stats.get("temps", {})
-    if isinstance(temps, dict):
-        for name, entry in temps.items():
-            value = _nested_number(entry)
-            if value is not None:
-                readings[str(name)] = {"value": value, "unit": "°C"}
-    sensor_units = {"clockspeed": "MHz", "voltage": "mV", "power": "W"}
-    for group, unit in sensor_units.items():
-        values = stats.get(group, {})
-        if isinstance(values, dict):
-            sensors = values.get("sensors", {})
-            if isinstance(sensors, dict):
-                for name, value in sensors.items():
-                    number = _nested_number(value)
-                    if number is not None:
-                        readings[f"{group}.{name}"] = {"value": number, "unit": unit}
+    if not isinstance(temps, dict):
+        return readings
+
+    primary_name = next((
+        name for name, entry in temps.items()
+        if isinstance(entry, dict) and entry.get("primary") is True
+    ), None)
+    for name, entry in temps.items():
+        if name == primary_name or not isinstance(entry, dict):
+            continue
+        if entry.get("primary") is not True:
+            continue
+        value = _nested_number(entry)
+        if value is not None:
+            readings[str(name)] = {"value": value, "unit": "°C"}
     return readings
 
 
@@ -201,7 +224,6 @@ def collect_dynamic(settings):
     power = stats.get("power", {}) if isinstance(stats.get("power"), dict) else {}
     fan = stats.get("fan", {}) if isinstance(stats.get("fan"), dict) else {}
 
-    temps = _temperature_values(stats)
     primary_temp = None
     raw_temps = stats.get("temps", {})
     if isinstance(raw_temps, dict):
@@ -211,7 +233,11 @@ def collect_dynamic(settings):
             preferred = next(iter(raw_temps.values()))
         primary_temp = _nested_number(preferred)
 
-    all_sensors = {device["id"]: _temperature_values(device["stats"]) for device in devices}
+    additional_temps = {
+        device["id"]: readings
+        for device in devices
+        if (readings := _additional_temperature_values(device["stats"]))
+    }
     used_bytes = _number(vram.get("used"))
     busy = _number(stats.get("busy_percent"))
     fan_rpm = _number(fan.get("speed_current"))
@@ -220,11 +246,28 @@ def collect_dynamic(settings):
     power_draw = _number(power.get("current"))
     if power_draw is None:
         power_draw = _number(power.get("average"))
-    performance = stats.get("performance_level") or stats.get("active_power_mizer_mode")
-    if isinstance(performance, dict):
-        performance = performance.get("type") or performance.get("value")
-    if performance is not None:
-        performance = str(performance)
+
+    power_management_mode = stats.get("active_power_mizer_mode")
+    if isinstance(power_management_mode, dict):
+        power_management_mode = (
+            power_management_mode.get("type")
+            or power_management_mode.get("value")
+        )
+    if power_management_mode is not None:
+        power_management_mode = str(power_management_mode)
+
+    active_power_states = stats.get("active_power_states")
+    core_power_state = (
+        active_power_states.get("core")
+        if isinstance(active_power_states, dict)
+        else None
+    )
+
+    performance_state = (
+        core_power_state.get("Index")
+        if isinstance(core_power_state, dict)
+        else None
+    )
 
     return {
         "gpu.temperature_c": metric(primary_temp, "°C"),
@@ -233,27 +276,58 @@ def collect_dynamic(settings):
         "gpu.core_clock_mhz": metric(_number(clocks.get("gpu_clockspeed")), "MHz"),
         "gpu.memory_clock_mhz": metric(_number(clocks.get("vram_clockspeed")), "MHz"),
         "gpu.power_w": metric(power_draw, "W"),
+        "gpu.power_limit_w": metric(_number(power.get("cap_current")), "W"),
         "gpu.memory_utilization_pct": metric(None, "%"),
         "gpu.fan_speed_pct": metric(_fan_percent(fan), "%"),
-        "gpu.performance_state": metric(performance, "text"),
+        "gpu.power_management_mode": metric(power_management_mode, "text"),
+        "gpu.performance_state": metric(performance_state, "index"),
         "gpu.encoder_utilization_pct": metric(None, "%"),
         "gpu.decoder_utilization_pct": metric(None, "%"),
         "gpu.fan_speed_rpm": metric(fan_rpm, "RPM"),
         "gpu.voltage_mv": metric(voltage, "mV"),
-        "gpu.sensors": metric(all_sensors, "json"),
-        "gpu.devices": metric(devices, "json"),
+        "gpu.sensors": metric(additional_temps, "json"),
     }
 
 
 def collect_static(settings):
-    devices = _device_snapshots(settings)
-    primary = _primary_device(devices)
+    # device_info is only needed for the low-frequency static job. Avoid
+    # requesting its large capability payload during every dynamic sample.
+    with _LactSession(settings) as session:
+        devices = session.request("list_devices")
+        if not isinstance(devices, list):
+            raise RuntimeError("LACT list_devices response is not an array")
+
+        snapshots = []
+        for device in devices:
+            if not isinstance(device, dict) or not isinstance(device.get("id"), str):
+                continue
+            stats = session.request("device_stats", {"id": device["id"]})
+            if not isinstance(stats, dict):
+                raise RuntimeError(f"LACT returned invalid device_stats for {device['id']}")
+            snapshots.append({
+                "id": device["id"],
+                "name": device.get("name") or device["id"],
+                "device_type": device.get("device_type", "dedicated"),
+                "stats": stats,
+            })
+
+        primary = _primary_device(snapshots)
+        info = _device_info(session, primary["id"])
+
     stats = primary["stats"]
     vram = stats.get("vram", {}) if isinstance(stats.get("vram"), dict) else {}
     power = stats.get("power", {}) if isinstance(stats.get("power"), dict) else {}
+    drm = info.get("drm_info", {}) if isinstance(info.get("drm_info"), dict) else {}
+
     total_bytes = _number(vram.get("total"))
-    power_limit = _number(power.get("cap_current"))
     return {
+        "gpu.name": metric(_text_field(primary.get("name")), "text"),
+        "gpu.architecture": metric(_text_field(drm.get("family_name")), "text"),
+        "gpu.vbios_version": metric(_text_field(info.get("vbios_version")), "text"),
         "gpu.vram_total_mib": metric(round(total_bytes / MIB, 2) if total_bytes is not None else None, "MiB"),
-        "gpu.power_limit_w": metric(power_limit, "W"),
+        "gpu.vram_type": metric(_text_field(drm.get("vram_type")), "text"),
+        "gpu.vram_vendor": metric(_text_field(drm.get("vram_vendor")), "text"),
+        "gpu.power_limit_min_w": metric(_number(power.get("cap_min")), "W"),
+        "gpu.power_limit_max_w": metric(_number(power.get("cap_max")), "W"),
+        "gpu.power_limit_default_w": metric(_number(power.get("cap_default")), "W"),
     }

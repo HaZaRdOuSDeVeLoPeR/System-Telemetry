@@ -842,17 +842,25 @@ collection. CPU sensor collection remains active for configured metrics.
 | `gpu.core_clock_mhz` | MHz | Graphics/core clock (`clocks.gr`) | LACT query | `gpu_dynamic` / 5 s |
 | `gpu.memory_clock_mhz` | MHz | GPU memory clock (`clocks.mem`) | LACT query | `gpu_dynamic` / 5 s |
 | `gpu.power_w` | W | Current GPU power draw | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.vram_total_mib` | MiB | Total GPU memory | LACT query | `gpu_static` / 60 s |
-| `gpu.power_limit_w` | W | Configured GPU power limit | LACT query | `gpu_static` / 60 s |
+| `gpu.name` | text | GPU model name | LACT device list | `gpu_static` / 60 s |
+| `gpu.architecture` | text | GPU architecture family when reported by LACT | LACT device info | `gpu_static` / 60 s |
+| `gpu.vbios_version` | text | GPU VBIOS version | LACT device info | `gpu_static` / 60 s |
+| `gpu.vram_total_mib` | MiB | Total GPU memory | LACT device stats | `gpu_static` / 60 s |
+| `gpu.vram_type` | text | VRAM type, when reported | LACT device info | `gpu_static` / 60 s |
+| `gpu.vram_vendor` | text | VRAM vendor, when reported | LACT device info | `gpu_static` / 60 s |
+| `gpu.power_limit_w` | W | Current configurable GPU power limit | LACT device stats | `gpu_dynamic` / 5 s |
+| `gpu.power_limit_min_w` | W | Minimum supported GPU power limit | LACT device stats | `gpu_static` / 60 s |
+| `gpu.power_limit_max_w` | W | Maximum supported GPU power limit | LACT device stats | `gpu_static` / 60 s |
+| `gpu.power_limit_default_w` | W | Default GPU power limit | LACT device stats | `gpu_static` / 60 s |
 | `gpu.memory_utilization_pct` | % | GPU memory utilization; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.fan_speed_pct` | % | Fan speed percentage; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.performance_state` | text | GPU performance state | LACT query | `gpu_dynamic` / 5 s |
+| `gpu.fan_speed_pct` | % | Fan PWM duty percentage derived from current and maximum PWM values | LACT query | `gpu_dynamic` / 5 s |
+| `gpu.performance_state` | index | GPU performance state | LACT query | `gpu_dynamic` / 5 s |
+| `gpu.power_management_mode` | text | GPU Power Management Mode | LACT query | `gpu_dynamic` / 5 s |
 | `gpu.encoder_utilization_pct` | % | Encoder utilization; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
 | `gpu.decoder_utilization_pct` | % | Decoder utilization; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
 | `gpu.fan_speed_rpm` | RPM | Fan rotational speed when exposed | LACT query | `gpu_dynamic` / 5 s |
 | `gpu.voltage_mv` | mV | GPU voltage when exposed | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.sensors` | json | Structured GPU sensor readings | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.devices` | json | Structured GPU device information | LACT query | `gpu_dynamic` / 5 s |
+| `gpu.sensors` | json | Supplementary primary temperature readings (for example hotspot and VRAM); excludes the primary GPU temperature | LACT device stats | `gpu_dynamic` / 5 s |
 
 
 Dynamic GPU readings are collected from the LACT daemon over its local Unix socket (`/run/lactd.sock`).
@@ -860,9 +868,8 @@ Static capacity/limit readings are collected separately at a slower
 interval.
 
 Additional dynamic fields include `gpu.memory_utilization_pct`,
-`gpu.fan_speed_pct`, `gpu.performance_state`,
-`gpu.encoder_utilization_pct`, and `gpu.decoder_utilization_pct`. LACT does not currently expose memory utilization or aggregate encoder/decoder utilization through its device-stats API, so these compatibility metrics are null. New fields include `gpu.fan_speed_rpm`, `gpu.voltage_mv`, `gpu.sensors`, and `gpu.devices`. Unsupported
-fields are retained as `null`.
+`gpu.fan_speed_pct`, `gpu.performance_state`, `gpu.power_management_mode`,
+`gpu.encoder_utilization_pct`, and `gpu.decoder_utilization_pct`. LACT does not currently expose memory utilization or aggregate encoder/decoder utilization through its device-stats API, so these compatibility metrics are null. New fields include `gpu.fan_speed_rpm`, `gpu.voltage_mv`, `gpu.power_limit_w`, and `gpu.sensors`. The current power limit is collected dynamically because it can be changed at runtime. `gpu.sensors` contains only supplementary temperature sensors marked primary by LACT; the primary GPU temperature is published separately. Raw device snapshots and duplicate clock/voltage sensor trees are not published. Unsupported fields are retained as `null`.
 
 If LACT or the GPU driver does not expose a field, the corresponding metric value
 can be `null` while the collection itself succeeds. Consumers should
@@ -874,7 +881,7 @@ X11/Wayland display is present. LACT hardware telemetry, OpenCL, Vulkan, and DRM
 independent of that GLX session limitation.
 
 The `sensors_readings` job also publishes `sensors.readings`, a JSON object
-containing numeric `*_input` readings exposed by `sensors -j`. GPU-specific dynamic readings are sourced from LACT in `gpu.sensors` and `gpu.devices`. The general lm-sensors collection remains useful for motherboard, chipset, CPU, fan, voltage, and other exposed readings.
+containing numeric `*_input` readings exposed by `sensors -j`. GPU-specific supplementary temperature readings are sourced from LACT in `gpu.sensors`; the individual scalar GPU metrics are published separately. The general lm-sensors collection remains useful for motherboard, chipset, CPU, fan, voltage, and other exposed readings.
 
 ### Graphics and video capabilities
 
