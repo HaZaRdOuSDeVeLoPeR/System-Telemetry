@@ -80,8 +80,19 @@ OUTPUTS = {
         'gpu.power_limit_min_w': 'W', 'gpu.power_limit_max_w': 'W',
         'gpu.power_limit_default_w': 'W', 'gpu.pcie': 'json',
     },
-    'memory.collect_dynamic': {'memory.ram_used_mib': 'MiB', 'memory.ram_available_mib': 'MiB', 'memory.swap_used_mib': 'MiB'},
-    'memory.collect_static': {'memory.ram_total_mib': 'MiB', 'memory.swap_total_mib': 'MiB'},
+    'memory.collect_dynamic': {
+        'memory.ram.used_mib': 'MiB', 'memory.ram.available_mib': 'MiB',
+        'memory.ram.utilization_pct': '%', 'memory.ram.free_mib': 'MiB',
+        'memory.ram.cached_mib': 'MiB', 'memory.ram.buffers_mib': 'MiB',
+        'memory.ram.shared_mib': 'MiB', 'memory.ram.slab_mib': 'MiB',
+        'memory.ram.slab_reclaimable_mib': 'MiB', 'memory.ram.slab_unreclaimable_mib': 'MiB',
+        'memory.ram.active_mib': 'MiB', 'memory.ram.inactive_mib': 'MiB',
+        'memory.ram.dirty_mib': 'MiB', 'memory.ram.writeback_mib': 'MiB',
+        'memory.ram.temperature_c': '°C', 'memory.sensor_status': 'json',
+        'memory.swap.total_mib': 'MiB', 'memory.swap.used_mib': 'MiB',
+        'memory.swap.free_mib': 'MiB', 'memory.swap.utilization_pct': '%',
+    },
+    'memory.collect_static': {'memory.ram.total_mib': 'MiB'},
     'nvme.collect_temperature': {'storage.temperature_c': '°C'},
     'sensors.collect_readings': {'sensors.readings': 'json'},
     'nvme.collect_health': {
@@ -112,10 +123,28 @@ OUTPUTS = {
 # These outputs are valid only when their corresponding optional sensor is
 # explicitly configured. The collector omits unconfigured sensor metrics.
 OPTIONAL_OUTPUTS = {
+    'memory.collect_dynamic': {'memory.ram.temperature_c', 'memory.sensor_status'},
     'cpu.collect_dynamic': {
         'cpu.temperature_c', 'cpu.voltage_v', 'cpu.power_w',
     },
     'gpu.collect_dynamic': {
         'gpu.hotspot_temperature_c', 'gpu.sensor_status', 'gpu.voltage_v',
     },
+}
+
+
+# Memory PSI and zram outputs are optional and have runtime-dependent IDs.
+# Keep the patterns narrow so collectors cannot publish arbitrary metrics.
+DYNAMIC_OUTPUTS = {
+    'memory.collect_dynamic': (
+        (r'memory\.pressure\.(?:some|full)_avg(?:10|60|300)_pct', '%'),
+        (r'memory\.pressure\.(?:some|full)_total_us', 'us'),
+        (r'memory\.zram\.zram[0-9]+\.disksize_mib', 'MiB'),
+        (r'memory\.zram\.zram[0-9]+\.memory_limit_mib', 'MiB'),
+        (r'memory\.zram\.zram[0-9]+\.original_mib', 'MiB'),
+        (r'memory\.zram\.zram[0-9]+\.compressed_mib', 'MiB'),
+        (r'memory\.zram\.zram[0-9]+\.memory_used_mib', 'MiB'),
+        (r'memory\.zram\.zram[0-9]+\.compression_ratio', 'ratio'),
+        (r'memory\.zram\.zram[0-9]+\.memory_efficiency_pct', '%'),
+    ),
 }

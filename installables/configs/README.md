@@ -12,6 +12,11 @@ The installer always replaces the runtime configuration with the shipped
 version-4 default. Save custom settings separately before installing if you
 want to retain them.
 
+The optional `global.memory_sensors.temperature` setting accepts the exact
+flattened `lm-sensors` identifier for a RAM temperature sensor. It defaults
+to an empty object, so RAM temperature collection does not invoke `sensors -j`
+unless explicitly configured. See the main documentation for the full setup.
+
 The required global `interval_limits` setting lets users adjust the accepted
 interval range for registered static and dynamic jobs. The shipped defaults
 are 300000 ms minimum with no maximum for static jobs, and 500–60000 ms for

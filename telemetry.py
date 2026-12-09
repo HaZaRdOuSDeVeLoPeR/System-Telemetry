@@ -17,9 +17,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from helpers.registry import FUNCTIONS, INTERVAL_CLASSES, OUTPUTS, OPTIONAL_OUTPUTS
+from helpers.registry import (
+    FUNCTIONS, INTERVAL_CLASSES, OUTPUTS, OPTIONAL_OUTPUTS,
+    DYNAMIC_OUTPUTS
+)
 
-VERSION = '2.5.0'
+VERSION = '2.6.0'
 CONFIG_VERSION = 4
 CACHE_SCHEMA_VERSION = 2
 DEFAULT_CONFIG = Path('/etc/system-telemetry/telemetry-config.json')
@@ -88,6 +91,18 @@ def validate_config(c):
     for alias, sensor_id in gpu_sensors.items():
         if not isinstance(sensor_id, str) or not sensor_id.strip():
             raise ValueError(f'global.gpu_sensors.{alias} must be a non-empty LACT sensor key')
+    memory_sensors = g.get('memory_sensors', {})
+    if not isinstance(memory_sensors, dict):
+        raise ValueError('global.memory_sensors must be an object')
+    unknown_memory_sensors = set(memory_sensors) - {'temperature'}
+    if unknown_memory_sensors:
+        raise ValueError(
+            f'global.memory_sensors contains unsupported metric aliases: {sorted(unknown_memory_sensors)}'
+        )
+    for alias, sensor_id in memory_sensors.items():
+        if not isinstance(sensor_id, str) or not sensor_id.strip():
+            raise ValueError(f'global.memory_sensors.{alias} must be a non-empty sensor identifier')
+
     lact_socket = g.get('lact_socket', '/run/lactd.sock')
     if not isinstance(lact_socket, str) or not lact_socket.strip():
         raise ValueError('global.lact_socket must be a non-empty path')
@@ -282,6 +297,13 @@ def read_cache(p):
     return {'schema_version': CACHE_SCHEMA_VERSION, 'collector': {}, 'metrics': {}}
 
 
+def _dynamic_unit(fn, metric_id):
+    for pattern, unit in DYNAMIC_OUTPUTS.get(fn, ()):
+        if re.fullmatch(pattern, metric_id):
+            return unit
+    return None
+
+
 def fail_job(cache, jid, fn, message, attempted):
     optional = OPTIONAL_OUTPUTS.get(fn, set())
     for mid, unit in OUTPUTS[fn].items():
@@ -300,6 +322,16 @@ def fail_job(cache, jid, fn, message, attempted):
             'last_attempt_at': attempted,
         }
 
+    # Runtime-discovered outputs (PSI and zram) are also retained as stale
+    # after a failed collection, but are never synthesized before first seen.
+    for mid, old in cache['metrics'].items():
+        if old.get('source') == jid and _dynamic_unit(fn, mid) is not None:
+            old.update({
+                'stale': True,
+                'error': message,
+                'last_attempt_at': attempted,
+            })
+
 
 def commit_job(
     cache, jid, fn, result, start_epoch, end_epoch, interval,
@@ -308,16 +340,23 @@ def commit_job(
     expected = OUTPUTS[fn]
     optional = OPTIONAL_OUTPUTS.get(fn, set())
     required = set(expected) - optional
-    if not required.issubset(result) or not set(result).issubset(expected):
+    allowed_dynamic = {
+        mid: _dynamic_unit(fn, mid) for mid in result if mid not in expected
+    }
+    invalid_dynamic = {mid for mid, unit in allowed_dynamic.items() if unit is None}
+    if not required.issubset(result) or invalid_dynamic:
         raise ValueError(
             f'returned metric IDs differ; required {sorted(required)}, '
-            f'allowed {sorted(expected)}, got {sorted(result)}'
+            f'allowed fixed IDs {sorted(expected)} and registered dynamic IDs, '
+            f'unregistered metric IDs {sorted(invalid_dynamic)}'
         )
 
     # Validate the complete result before mutating the cache.
     prepared = {}
+    units = {}
     for mid, item in result.items():
-        unit = expected[mid]
+        unit = expected[mid] if mid in expected else allowed_dynamic[mid]
+        units[mid] = unit
         if not isinstance(item, dict) or 'value' not in item:
             raise ValueError(f'{mid} must contain value and unit')
         if item.get('unit', unit) != unit:
@@ -331,14 +370,19 @@ def commit_job(
         execution_duration_ms if execution_duration_ms is not None
         else (end_epoch - start_epoch) * 1000, 3
     )
-    # Optional outputs omitted by a collector are no longer configured. Remove
-    # their old records so consumers cannot mistake an old value for current data.
+
     for mid in optional - set(result):
         cache['metrics'].pop(mid, None)
+
+    # Runtime-discovered outputs that disappear (for example, a removed zram
+    # device or unavailable PSI interface) are removed after a successful scan.
+    for mid, old in list(cache['metrics'].items()):
+        if old.get('source') == jid and _dynamic_unit(fn, mid) is not None and mid not in result:
+            cache['metrics'].pop(mid, None)
     for mid, value in prepared.items():
         cache['metrics'][mid] = {
             'value': value,
-            'unit': expected[mid],
+            'unit': units[mid],
             'collected_at': stamp(end_epoch),
             'timestamp_epoch': end_epoch,
             'configured_interval_ms': interval,

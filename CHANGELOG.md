@@ -1,5 +1,12 @@
 # Changelogs
 
+## v2.6.0 - Released Wednesday 09 December 2026 10:28:29 PM IST
+
+- Expand memory telemetry with detailed RAM and swap accounting, utilization, Linux memory pressure (PSI), and per-device zram compression statistics.
+- Add opt-in RAM temperature collection using an exact configured `lm-sensors` identifier; leave sensor polling disabled by default.
+- Keep physical RAM capacity in the static memory job; collect swap capacity and all other runtime memory metrics dynamically.
+- Add strict registry validation for runtime-discovered PSI and zram metric IDs, including cleanup when optional sources disappear.
+
 ## v2.5.0 - Released Wednesday 09 December 2026 01:13:16 PM IST
 
 - **GPU telemetry overhaul:** Replaced general LACT polling and `nvidia-smi` dependencies with direct NVML access, adding GPU temperatures, clocks, power, energy, memory, fan RPM, encoder/decoder utilization, PCIe throughput and throttle telemetry.

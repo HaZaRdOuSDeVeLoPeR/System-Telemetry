@@ -1,6 +1,6 @@
 # System Telemetry
 
-**Version:** 2.5.0
+**Version:** 2.6.0
 **Platform:** Linux
 **Runtime:** Python 3.10+ (standard library; optional `nvidia-ml-py` for NVIDIA GPU telemetry)
 **Service manager:** systemd system service (machine-wide)
@@ -264,7 +264,7 @@ system-telemetry/
 | `collectors/cpu.py` | static and dynamic CPU telemetry collectors |
 | `collectors/gpu.py` | NVIDIA GPU static/dynamic telemetry through direct NVML and sysfs/hwmon |
 | `helpers/nvml.py` | Shared NVML initialization, device discovery, direct query helpers and error isolation |
-| `collectors/memory.py` | RAM and swap collectors |
+| `collectors/memory.py` | RAM, swap, memory-pressure and zram collectors |
 | `collectors/nvme.py` | NVMe temperature and SMART health via `nvme-cli` |
 | `collectors/sensors.py` | General numeric lm-sensors readings |
 | `collectors/graphics.py` | Static graphics API and video capabilities; GPU identity remains in `gpu_static` |
@@ -393,6 +393,7 @@ represented as `null`, not zero. Full per-controller output is available in
 Before relying on all metrics, review:
 
 - `global.cpu_sensors` to explicitly map optional CPU temperature, voltage, and power metrics to exact sensor identifiers from `sensors.readings`. It defaults to an empty object.
+- `global.memory_sensors` to map optional RAM temperature telemetry to an exact `sensors -j` identifier. It defaults to an empty object.
 - `global.gpu_sensors` to map optional GPU hotspot and VRAM temperature metrics to exact keys from LACT's `device_stats` response, and optionally enable GPU core voltage using its `voltage.gpu` field. It defaults to an empty object; LACT remains optional.
 - `global.nvme_sysfs_name` (defaults to `auto`) and `global.nvme_devices` if
   controller discovery needs an override.
@@ -498,6 +499,7 @@ the target machine:
 | `nvme_sysfs_name` | `auto` | NVMe controller name used to locate the temperature sensor |
 | `cpu_sensors` | `{}` | Optional exact lm-sensors identifiers for CPU temperature and voltage, plus a typed power-source definition |
 | `gpu_sensors` | `{}` | Optional LACT sensor keys for GPU hotspot/VRAM temperatures and GPU core voltage |
+| `memory_sensors` | `{}` | Optional exact lm-sensors identifier for RAM temperature |
 | `lact_socket` | `/run/lactd.sock` | Optional LACT daemon Unix socket path |
 | `lact_timeout_ms` | `250` | Timeout for each LACT socket request, from 50 to 5000 ms |
 | `cpu_utilization_sample_ms` | `500` | Time between the two `/proc/stat` reads used for one utilization sample |
@@ -1045,19 +1047,87 @@ Public IP collection is a separate job and can be disabled independently.
 
 ### Memory
 
+The memory collector separates slowly changing physical RAM capacity from
+runtime memory activity. `memory_static` reports physical RAM capacity;
+`memory_dynamic` reports RAM, swap, optional memory pressure (PSI), and any
+active zram devices. All dynamic memory metrics share the configured
+`memory_dynamic` interval.
+
+Optional RAM temperature is read by `memory.collect_dynamic` through
+`lm-sensors`. Configure the exact flattened identifier from `sensors -j` in
+`global.memory_sensors.temperature`; the collector does not guess DIMM or
+chip names. For example:
+
+```json
+"memory_sensors": {
+  "temperature": "spd5118-i2c-6-50.temp1.temp1_input"
+}
+```
+
+Leave `memory_sensors` empty to avoid an additional `sensors -j` call. When
+configured, `memory.ram.temperature_c` contains the reading and
+`memory.sensor_status` reports the selected identifier, availability and any
+error. Sensor identifiers can vary across systems and boots, so use the exact
+identifier reported by the local `sensors -j` output.
+
 | Metric ID | Unit | Description | Collection method | Job / interval |
 |---|---|---|---|---|
-| `memory.ram_used_mib` | MiB | RAM used, calculated as `MemTotal - MemAvailable` | `/proc/meminfo` | `memory_dynamic` / 5 s |
-| `memory.ram_available_mib` | MiB | Kernel-reported available RAM (`MemAvailable`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
-| `memory.swap_used_mib` | MiB | Swap used, calculated as `SwapTotal - SwapFree` | `/proc/meminfo` | `memory_dynamic` / 5 s |
-| `memory.ram_total_mib` | MiB | Total physical RAM | `/proc/meminfo` | `memory_static` / 60 s |
-| `memory.swap_total_mib` | MiB | Total configured swap capacity | `/proc/meminfo` | `memory_static` / 60 s |
+| `memory.ram.total_mib` | MiB | Total physical RAM | `/proc/meminfo` (`MemTotal`) | `memory_static` / 600 s |
+| `memory.ram.used_mib` | MiB | RAM used, calculated as `MemTotal - MemAvailable` | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.available_mib` | MiB | Kernel estimate of memory available to new workloads (`MemAvailable`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.utilization_pct` | % | `(MemTotal - MemAvailable) / MemTotal * 100` | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.free_mib` | MiB | Completely unused RAM (`MemFree`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.cached_mib` | MiB | Page cache (`Cached`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.buffers_mib` | MiB | Buffer memory (`Buffers`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.shared_mib` | MiB | Shared memory (`Shmem`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.slab_mib` | MiB | Kernel slab allocation (`Slab`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.slab_reclaimable_mib` | MiB | Reclaimable slab (`SReclaimable`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.slab_unreclaimable_mib` | MiB | Unreclaimable slab (`SUnreclaim`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.active_mib` | MiB | Active memory (`Active`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.inactive_mib` | MiB | Inactive memory (`Inactive`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.dirty_mib` | MiB | Memory waiting to be written to storage (`Dirty`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.writeback_mib` | MiB | Memory currently being written to storage (`Writeback`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.ram.temperature_c` | °C | Optional RAM temperature from the exact configured lm-sensors identifier | `sensors -j` | `memory_dynamic` / 5 s |
+| `memory.sensor_status` | json | Configured RAM sensor identifier, availability and collection errors | `sensors -j` | `memory_dynamic` / 5 s |
+| `memory.swap.total_mib` | MiB | Total configured swap capacity (`SwapTotal`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.swap.used_mib` | MiB | Swap used, calculated as `SwapTotal - SwapFree` | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.swap.free_mib` | MiB | Unused swap (`SwapFree`) | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.swap.utilization_pct` | % | `SwapTotal - SwapFree`, divided by `SwapTotal` | `/proc/meminfo` | `memory_dynamic` / 5 s |
+| `memory.pressure.some_avg10_pct` | % | Memory-stall percentage over the last 10 seconds (`some`) | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.some_avg60_pct` | % | Memory-stall percentage over the last 60 seconds (`some`) | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.some_avg300_pct` | % | Memory-stall percentage over the last 300 seconds (`some`) | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.some_total_us` | us | Cumulative time tasks were stalled on memory (`some`) | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.full_avg10_pct` | % | Full memory-stall percentage over the last 10 seconds | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.full_avg60_pct` | % | Full memory-stall percentage over the last 60 seconds | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.full_avg300_pct` | % | Full memory-stall percentage over the last 300 seconds | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.pressure.full_total_us` | us | Cumulative time all non-idle tasks were simultaneously stalled on memory (`full`) | `/proc/pressure/memory` | `memory_dynamic` / 5 s; optional |
+| `memory.zram.zramN.disksize_mib` | MiB | Configured logical capacity of a zram device | `/sys/block/zramN/disksize` | `memory_dynamic` / 5 s; per-device, optional |
+| `memory.zram.zramN.memory_limit_mib` | MiB | Configured physical-memory limit; zero means no explicit limit | `/sys/block/zramN/mm_stat` | `memory_dynamic` / 5 s; per-device, optional |
+| `memory.zram.zramN.original_mib` | MiB | Uncompressed data size stored in zram | `/sys/block/zramN/mm_stat` | `memory_dynamic` / 5 s; per-device, optional |
+| `memory.zram.zramN.compressed_mib` | MiB | Compressed data size stored in zram | `/sys/block/zramN/mm_stat` | `memory_dynamic` / 5 s; per-device, optional |
+| `memory.zram.zramN.memory_used_mib` | MiB | Physical memory consumed by zram | `/sys/block/zramN/mm_stat` | `memory_dynamic` / 5 s; per-device, optional |
+| `memory.zram.zramN.compression_ratio` | ratio | `original / compressed`; null when compressed size is zero | `/sys/block/zramN/mm_stat` | `memory_dynamic` / 5 s; per-device, optional |
+| `memory.zram.zramN.memory_efficiency_pct` | % | `original / memory_used * 100`; can exceed 100%; null when memory use is zero | `/sys/block/zramN/mm_stat` | `memory_dynamic` / 5 s; per-device, optional |
 
+`/proc/meminfo` reports most quantities in kB; the collector converts them
+to MiB. `MemAvailable` is the kernel's estimate of memory available to new
+workloads and is intentionally used for the used-RAM calculation instead of
+reconstructing availability from `MemFree` and cache fields.
 
-Memory values are converted from the kB values reported by
-`/proc/meminfo` to MiB by dividing by 1024. `ram_used_mib` is
-intentionally based on `MemAvailable`, not simply `MemFree`, because
-Linux uses otherwise-free memory for reclaimable caches.
+The RAM breakdown fields (free, cached, buffers, shared, slab, active,
+inactive, dirty and writeback) describe overlapping kernel accounting views.
+They must not be added together to reconstruct used or total RAM. Swap
+capacity is dynamic because swap devices/files can be enabled or disabled
+while the service is running. If swap capacity is zero, utilization is null.
+
+PSI metrics are omitted when `/proc/pressure/memory` or a pressure class is
+unavailable. PSI `avg10`, `avg60` and `avg300` are percentages; `total` is a
+cumulative microsecond counter. Per-device zram metrics are discovered from
+numeric `zramN` sysfs devices and omitted when unavailable. The compression
+ratio compares the original and compressed data sizes; memory efficiency
+compares original data size with actual physical memory consumed. VM activity
+counters (page-in/page-out and swap-in/swap-out activity) are intentionally
+not collected by this job.
 
 ### NVMe storage
 
@@ -1133,7 +1203,7 @@ jq -r '.metrics["gpu.vram_used_mib"].value' \
     /run/system-telemetry/metrics.json
 
 # RAM available
-jq -r '.metrics["memory.ram_available_mib"].value' \
+jq -r '.metrics["memory.ram.available_mib"].value' \
     /run/system-telemetry/metrics.json
 
 # NVMe temperature
@@ -1553,7 +1623,7 @@ The supplied schedule uses:
     metrics, and network counters.
 -   600 seconds for static CPU information.
 -   30 seconds for NVMe temperature.
--   60 seconds for static GPU and memory information.
+-   600 seconds for static GPU and physical memory information.
 -   600 seconds for NVMe SMART health information.
 
 The scheduler sleeps between checks. Hardware collection happens in a
@@ -1782,7 +1852,7 @@ removes the systemd unit, reloads systemd, and deletes:
 
 ## Version and compatibility
 
--   Collector version: `2.5.0`
+-   Collector version: `2.6.0`
 -   Configuration version: `4`
 -   Cache schema version: `2`
 -   Job scheduling model: one configured job maps to one unique
