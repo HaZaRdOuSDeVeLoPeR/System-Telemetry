@@ -2,7 +2,6 @@
 Description=System Telemetry Collector
 Documentation=file:/usr/lib/system-telemetry/README.md
 Documentation=file:/usr/lib/system-telemetry/DOCUMENTATION.md
-Wants=lactd.service
 After=local-fs.target
 
 [Service]

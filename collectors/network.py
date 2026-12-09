@@ -1,11 +1,16 @@
 """Linux network interface, traffic, addressing, Wi-Fi, and public-IP telemetry."""
 from __future__ import annotations
+import sys
 import json
 import re
-import subprocess
 import time
 from pathlib import Path
-from .common import metric, run_command
+
+ROOT = str(Path(__file__).resolve().parents[1])
+if ROOT not in sys.path:
+	sys.path.insert(0, ROOT)
+
+from helpers.common import metric, run_command
 
 SYS_NET = Path('/sys/class/net')
 

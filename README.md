@@ -7,11 +7,11 @@ The collector centralizes collection: consumers read the cache instead of indepe
 ## Features
 
 - Static and dynamic CPU telemetry, including identity, cache topology, utilization, frequency, and explicitly configured temperature, voltage, and power sensors
-- GPU telemetry through the optional [LACT](https://github.com/ilya-zlobintsev/LACT) daemon
+- NVIDIA GPU telemetry through direct NVML access (`pynvml`) with sysfs/hwmon supplementation and optional LACT temperature fallback
 - RAM and swap usage
 - NVMe temperature and SMART health
 - General sensor readings through `lm-sensors`
-- Graphics API and video capability information
+- Static graphics API-version and video capability inventory
 - Network interface inventory, counters, addressing, Wi-Fi and optional public-IP information
 - Configurable collection intervals, timeouts, and jobs
 - A compact, atomically replaced JSON cache
@@ -21,7 +21,7 @@ The collector centralizes collection: consumers read the cache instead of indepe
 | Requirement | Details |
 | --- | --- |
 | Operating system | Linux with `/proc` and `/sys` |
-| Python | 3.10 or newer; standard library only |
+| Python | 3.10 or newer; `nvidia-ml-py` is required for NVIDIA GPU telemetry |
 | Service manager | systemd |
 | Installation | Root privileges |
 | Optional utilities | Install only those needed for the metrics you want; see [Optional hardware and system utilities](DOCUMENTATION.md#optional-hardware-and-system-utilities) |
@@ -71,8 +71,8 @@ The cache is stored under `/run/system-telemetry/` and is world-readable by defa
 
 ## Project status
 
-- **Current development version:** `2.4.0-dev`
-- **Configuration format:** `2`
-- **Cache schema:** `1`
+- **Current release:** `2.5.0`
+- **Configuration format:** `3`
+- **Cache schema:** `2`
 
 System Telemetry is intended for Linux systems using systemd. Optional hardware interfaces and utilities determine which metrics are available; their absence should not prevent unrelated collectors from running.

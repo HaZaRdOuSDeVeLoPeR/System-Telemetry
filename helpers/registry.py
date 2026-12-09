@@ -1,18 +1,23 @@
-from . import cpu, gpu, memory, nvme, graphics, network, sensors
+import sys
+from pathlib import Path
+
+ROOT = str(Path(__file__).resolve().parents[1])
+if ROOT not in sys.path:
+	sys.path.insert(0, ROOT)
+
+from collectors import cpu, gpu, memory, nvme, graphics, network, sensors
 
 FUNCTIONS = {
     'cpu.collect_static': cpu.collect_static,
     'cpu.collect_dynamic': cpu.collect_dynamic,
     'gpu.collect_dynamic': gpu.collect_dynamic,
     'gpu.collect_static': gpu.collect_static,
+    'graphics.collect_static': graphics.collect_static,
     'memory.collect_dynamic': memory.collect_dynamic,
     'memory.collect_static': memory.collect_static,
     'nvme.collect_temperature': nvme.collect_temperature,
     'nvme.collect_health': nvme.collect_health,
     'sensors.collect_readings': sensors.collect_readings,
-    'graphics.collect_identity': graphics.collect_identity,
-    'graphics.collect_apis': graphics.collect_apis,
-    'graphics.collect_video': graphics.collect_video,
     'network.collect_inventory': network.collect_inventory,
     'network.collect_counters': network.collect_counters,
     'network.collect_addressing': network.collect_addressing,
@@ -33,19 +38,26 @@ OUTPUTS = {
         'cpu.temperature_c': '°C', 'cpu.voltage_v': 'V', 'cpu.power_w': 'W',
     },
     'gpu.collect_dynamic': {
-        'gpu.temperature_c': '°C', 'gpu.utilization_pct': '%', 'gpu.vram_used_mib': 'MiB',
-        'gpu.core_clock_mhz': 'MHz', 'gpu.memory_clock_mhz': 'MHz', 'gpu.power_w': 'W',
+        'gpu.temperature_c': '°C', 'gpu.hotspot_temperature_c': '°C', 'gpu.memory_temperature_c': '°C',
+        'gpu.utilization_pct': '%', 'gpu.vram_used_mib': 'MiB',
+        'gpu.vram_reserved_mib': 'MiB', 'gpu.vram_free_mib': 'MiB',
+        'gpu.core_clock_mhz': 'MHz', 'gpu.sm_clock_mhz': 'MHz',
+        'gpu.memory_clock_mhz': 'MHz', 'gpu.video_clock_mhz': 'MHz',
+        'gpu.power_w': 'W', 'gpu.energy_j': 'J', 'gpu.voltage_v': 'V',
         'gpu.memory_utilization_pct': '%', 'gpu.fan_speed_pct': '%',
-        'gpu.power_management_mode': 'text', 'gpu.performance_state': 'index',
-        'gpu.encoder_utilization_pct': '%', 'gpu.decoder_utilization_pct': '%',
-        'gpu.fan_speed_rpm': 'RPM', 'gpu.voltage_mv': 'mV',
-        'gpu.power_limit_w': 'W', 'gpu.sensors': 'json',
+        'gpu.performance_state': 'index', 'gpu.encoder_utilization_pct': '%',
+        'gpu.decoder_utilization_pct': '%', 'gpu.fan_speed_rpm': 'RPM',
+        'gpu.power_limit_w': 'W', 'gpu.pcie_rx_kb_s': 'kB/s',
+        'gpu.pcie_tx_kb_s': 'kB/s', 'gpu.pcie_generation_current': 'generation',
+        'gpu.pcie_width_current': 'lanes', 'gpu.throttle_reasons': 'json',
+        'gpu.sensors': 'json', 'gpu.sensor_status': 'json',
     },
     'gpu.collect_static': {
-        'gpu.name': 'text', 'gpu.architecture': 'text', 'gpu.vbios_version': 'text',
-        'gpu.vram_total_mib': 'MiB', 'gpu.vram_type': 'text', 'gpu.vram_vendor': 'text',
-        'gpu.power_limit_min_w': 'W',
-        'gpu.power_limit_max_w': 'W', 'gpu.power_limit_default_w': 'W',
+        'gpu.name': 'text', 'gpu.uuid': 'text', 'gpu.pci_bus_id': 'text',
+        'gpu.driver_version': 'text', 'gpu.architecture': 'text',
+        'gpu.vbios_version': 'text', 'gpu.vram_total_mib': 'MiB',
+        'gpu.power_limit_min_w': 'W', 'gpu.power_limit_max_w': 'W',
+        'gpu.power_limit_default_w': 'W', 'gpu.pcie': 'json',
     },
     'memory.collect_dynamic': {'memory.ram_used_mib': 'MiB', 'memory.ram_available_mib': 'MiB', 'memory.swap_used_mib': 'MiB'},
     'memory.collect_static': {'memory.ram_total_mib': 'MiB', 'memory.swap_total_mib': 'MiB'},
@@ -63,13 +75,11 @@ OUTPUTS = {
         'storage.warning_temperature_time_min': 'minutes',
         'storage.critical_temperature_time_min': 'minutes',
     },
-    'graphics.collect_identity': {
-        'graphics.gpu.available': 'bool', 'graphics.gpu.name': 'text', 'graphics.gpu.uuid': 'text', 'graphics.gpu.pci': 'json',
-        'graphics.gpu.driver_version': 'text', 'graphics.gpu.vbios_version': 'text',
-        'graphics.gpu.vram_total_mib': 'MiB', 'graphics.gpu.pcie_link': 'json',
+    'graphics.collect_static': {
+        'graphics.collection_timings_ms': 'json',
+        'graphics.opencl': 'json', 'graphics.opengl': 'json', 'graphics.vulkan': 'json',
+        'graphics.video.vaapi': 'json', 'graphics.video.ffmpeg': 'json',
     },
-    'graphics.collect_apis': {'graphics.opencl': 'json', 'graphics.opengl': 'json', 'graphics.vulkan': 'json'},
-    'graphics.collect_video': {'graphics.video.vaapi': 'json', 'graphics.video.ffmpeg': 'json'},
     'network.collect_inventory': {'network.interfaces': 'json'},
     'network.collect_counters': {'network.interface_counters': 'json'},
     'network.collect_addressing': {'network.addressing': 'json'},
@@ -83,5 +93,8 @@ OUTPUTS = {
 OPTIONAL_OUTPUTS = {
     'cpu.collect_dynamic': {
         'cpu.temperature_c', 'cpu.voltage_v', 'cpu.power_w',
+    },
+    'gpu.collect_dynamic': {
+        'gpu.hotspot_temperature_c', 'gpu.sensor_status', 'gpu.voltage_v',
     },
 }

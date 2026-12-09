@@ -1,1 +1,1 @@
-"""Device-specific telemetry collectors."""
+"""Generic Telemetry collectors."""

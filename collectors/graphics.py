@@ -1,198 +1,444 @@
-"""GPU identity, graphics API, and video acceleration capability collectors."""
+"""Static graphics-stack inventory using direct libraries and native system data."""
 from __future__ import annotations
-import csv
-import json
+
+import ctypes
 import re
 import subprocess
-from io import StringIO
+import time
+import sys
 from pathlib import Path
-from .common import metric, run_command
+
+ROOT = str(Path(__file__).resolve().parents[1])
+if ROOT not in sys.path:
+	sys.path.insert(0, ROOT)
+
+from helpers import nvml
+from helpers.common import metric, run_command
 
 
 def _optional_command(args, timeout_ms):
     try:
         return run_command(args, timeout_ms), None
     except (OSError, RuntimeError, TimeoutError) as exc:
-        return None, f'{args[0]}: {exc}'
+        return None, f"{args[0]}: {exc}"
 
 
-def _nvidia_query(fields, timeout_ms):
-    raw = run_command(['nvidia-smi', f'--query-gpu={fields}', '--format=csv,noheader'], timeout_ms)
-    rows = list(csv.reader(StringIO(raw), skipinitialspace=True))
-    if not rows or len(rows[0]) != len(fields.split(',')):
-        raise RuntimeError(f'unexpected nvidia-smi output: {raw!r}')
-    return [v.strip() if v.strip().upper() not in {'N/A', '[N/A]', '[NOT SUPPORTED]', ''} else None for v in rows[0]]
-
-
-def _normalize_pci_address(bus_id):
-    """Normalize nvidia-smi's 8-digit PCI domain to sysfs BDF form."""
-    if not bus_id:
-        return None
-    match = re.fullmatch(
-        r'(?P<domain>[0-9a-fA-F]{4,8}):(?P<bus>[0-9a-fA-F]{2}):'
-        r'(?P<device>[0-9a-fA-F]{2})\.(?P<function>[0-7])',
-        bus_id.strip(),
-    )
-    if not match:
-        return bus_id.strip().lower()
-    domain = f"{int(match.group('domain'), 16):04x}"
-    return f"{domain}:{match.group('bus').lower()}:{match.group('device').lower()}.{match.group('function')}"
-
-
-def _numeric_value(value):
-    """Parse numeric nvidia-smi values, tolerating display units and width suffixes."""
-    if value is None:
-        return None
-    match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(?:MiB|MB|MHz|W|x)?\s*', str(value), re.IGNORECASE)
-    return int(float(match.group(1))) if match else None
-
-
-def _pci_details(bus_id):
-    if not bus_id:
-        return {}
-    normalized = _normalize_pci_address(bus_id)
-    dev = Path('/sys/bus/pci/devices') / normalized
-    result = {'pci_address': normalized}
-    for key, filename in [('vendor_id', 'vendor'), ('device_id', 'device'), ('subsystem_vendor_id', 'subsystem_vendor'), ('subsystem_device_id', 'subsystem_device'), ('pci_class', 'class')]:
-        try:
-            result[key] = (dev / filename).read_text().strip()
-        except OSError:
-            result[key] = None
+def _target_gpu_pci():
+    """Return the primary NVIDIA GPU PCI address only for graphics-device matching."""
     try:
-        result['kernel_driver'] = (dev / 'driver').resolve().name
+        primary = nvml.primary_device(nvml.devices())
+        return primary.get("pci_bus_id") if primary else None
+    except Exception:
+        return None
+
+
+def _version_string(value):
+    return f"{(value >> 22) & 0x7f}.{(value >> 12) & 0x3ff}.{value & 0xfff}"
+
+
+class _VkApplicationInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32), ("pNext", ctypes.c_void_p),
+        ("pApplicationName", ctypes.c_char_p), ("applicationVersion", ctypes.c_uint32),
+        ("pEngineName", ctypes.c_char_p), ("engineVersion", ctypes.c_uint32),
+        ("apiVersion", ctypes.c_uint32),
+    ]
+
+
+class _VkInstanceCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_uint32), ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32), ("pApplicationInfo", ctypes.POINTER(_VkApplicationInfo)),
+        ("enabledLayerCount", ctypes.c_uint32), ("ppEnabledLayerNames", ctypes.c_void_p),
+        ("enabledExtensionCount", ctypes.c_uint32), ("ppEnabledExtensionNames", ctypes.c_void_p),
+    ]
+
+
+class _VkPhysicalDeviceProperties(ctypes.Structure):
+    # The initial fields are the Vulkan ABI-defined prefix; trailing storage
+    # safely accommodates the implementation-specific limits/sparse properties.
+    _fields_ = [
+        ("apiVersion", ctypes.c_uint32), ("driverVersion", ctypes.c_uint32),
+        ("vendorID", ctypes.c_uint32), ("deviceID", ctypes.c_uint32),
+        ("deviceType", ctypes.c_uint32), ("deviceName", ctypes.c_char * 256),
+        ("pipelineCacheUUID", ctypes.c_ubyte * 16), ("_tail", ctypes.c_ubyte * 1024),
+    ]
+
+
+def _vulkan_version():
+    vk = None
+    instance = ctypes.c_void_p()
+    loader_version = None
+    try:
+        vk = ctypes.CDLL("libvulkan.so.1")
+        get_version = vk.vkEnumerateInstanceVersion
+        get_version.restype = ctypes.c_int32
+        get_version.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+        raw_version = ctypes.c_uint32(0)
+        result = get_version(ctypes.byref(raw_version))
+        if result != 0:
+            raise RuntimeError(f"vkEnumerateInstanceVersion returned {result}")
+        loader_version = _version_string(raw_version.value)
+
+        app = _VkApplicationInfo(0, None, b"system-telemetry", 1, b"system-telemetry", 1, raw_version.value)
+        create = _VkInstanceCreateInfo(1, None, 0, ctypes.pointer(app), 0, None, 0, None)
+        create_instance = vk.vkCreateInstance
+        create_instance.restype = ctypes.c_int32
+        create_instance.argtypes = [ctypes.POINTER(_VkInstanceCreateInfo), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        result = create_instance(ctypes.byref(create), None, ctypes.byref(instance))
+        if result != 0:
+            return {
+                "available": True, "loader_version": loader_version, "devices": [],
+                "device_enumeration_error": f"vkCreateInstance returned {result}",
+            }
+
+        enumerate_devices = vk.vkEnumeratePhysicalDevices
+        enumerate_devices.restype = ctypes.c_int32
+        enumerate_devices.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p)]
+        count = ctypes.c_uint32(0)
+        result = enumerate_devices(instance, ctypes.byref(count), None)
+        if result != 0:
+            return {
+                "available": True, "loader_version": loader_version, "devices": [],
+                "device_enumeration_error": f"vkEnumeratePhysicalDevices count returned {result}",
+            }
+        handles = (ctypes.c_void_p * count.value)()
+        if count.value:
+            result = enumerate_devices(instance, ctypes.byref(count), handles)
+            if result != 0:
+                return {
+                    "available": True, "loader_version": loader_version, "devices": [],
+                    "device_enumeration_error": f"vkEnumeratePhysicalDevices returned {result}",
+                }
+
+        get_properties = vk.vkGetPhysicalDeviceProperties
+        get_properties.restype = None
+        get_properties.argtypes = [ctypes.c_void_p, ctypes.POINTER(_VkPhysicalDeviceProperties)]
+        devices = []
+        type_names = {1: "integrated", 2: "discrete", 3: "virtual", 4: "cpu", 0: "other"}
+        for handle in handles:
+            props = _VkPhysicalDeviceProperties()
+            get_properties(handle, ctypes.byref(props))
+            devices.append({
+                "name": bytes(props.deviceName).split(b"\0", 1)[0].decode("utf-8", "replace"),
+                "vendor_id": f"0x{props.vendorID:04x}",
+                "device_id": f"0x{props.deviceID:04x}",
+                "device_type": type_names.get(props.deviceType, f"unknown:{props.deviceType}"),
+                "api_version": _version_string(props.apiVersion),
+                "driver_version": props.driverVersion,
+            })
+        return {"available": True, "loader_version": loader_version, "devices": devices}
+    except Exception as exc:
+        return {"available": False, "loader_version": loader_version, "devices": [], "error": str(exc)}
+    finally:
+        if vk is not None and instance:
+            try:
+                destroy = vk.vkDestroyInstance
+                destroy.restype = None
+                destroy.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                destroy(instance, None)
+            except Exception:
+                pass
+
+
+def _drm_pci_address(device_path):
+    if not device_path:
+        return None
+    try:
+        resolved = (Path("/sys/class/drm") / Path(device_path).name / "device").resolve()
+        # The resolved device directory is normally .../0000:BB:DD.F.
+        candidate = resolved.name.lower()
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", candidate):
+            return candidate
     except OSError:
-        result['kernel_driver'] = None
+        pass
+    return None
+
+
+def _opengl_version(target_pci=None):
+    """Query a headless OpenGL context using the known-working EGL sequence.
+
+    Device metadata is deliberately queried only after context creation: the
+    standalone probe succeeds without pre-querying EGL device strings, and some
+    vendor EGL implementations are sensitive to the order of those calls.
+    """
+    egl = None
     try:
-        result['numa_node'] = int((dev / 'numa_node').read_text().strip())
-    except (OSError, ValueError):
-        result['numa_node'] = None
-    return result
+        egl = ctypes.CDLL("libEGL.so.1")
+        gl = ctypes.CDLL("libOpenGL.so.0")
+        EGL_OPENGL_API, EGL_NONE = 0x30A2, 0x3038
+        EGL_PLATFORM_DEVICE_EXT = 0x313F
+        EGL_NO_CONTEXT, EGL_NO_SURFACE = ctypes.c_void_p(0), ctypes.c_void_p(0)
+        EGL_DRM_DEVICE_FILE_EXT = 0x3233
+
+        egl.eglGetProcAddress.restype = ctypes.c_void_p
+        egl.eglGetProcAddress.argtypes = [ctypes.c_char_p]
+        egl.eglGetPlatformDisplay.restype = ctypes.c_void_p
+        egl.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        egl.eglInitialize.restype = ctypes.c_uint
+        egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+        egl.eglBindAPI.restype = ctypes.c_uint
+        egl.eglBindAPI.argtypes = [ctypes.c_uint]
+        egl.eglChooseConfig.restype = ctypes.c_uint
+        egl.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        egl.eglCreateContext.restype = ctypes.c_void_p
+        egl.eglCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        egl.eglMakeCurrent.restype = ctypes.c_uint
+        egl.eglMakeCurrent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        egl.eglDestroyContext.restype = ctypes.c_uint
+        egl.eglDestroyContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        egl.eglTerminate.restype = ctypes.c_uint
+        egl.eglTerminate.argtypes = [ctypes.c_void_p]
+        egl.eglGetError.restype = ctypes.c_uint
+        egl.eglGetError.argtypes = []
+
+        query_devices_ptr = egl.eglGetProcAddress(b"eglQueryDevicesEXT")
+        query_string_ptr = egl.eglGetProcAddress(b"eglQueryDeviceStringEXT")
+        if not query_devices_ptr:
+            raise RuntimeError("eglQueryDevicesEXT is unavailable")
+        query_devices = ctypes.CFUNCTYPE(
+            ctypes.c_uint, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
+        )(query_devices_ptr)
+        query_string = (
+            ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int)(query_string_ptr)
+            if query_string_ptr else None
+        )
+        devices = (ctypes.c_void_p * 4)()
+        count = ctypes.c_int(0)
+        if not query_devices(4, devices, ctypes.byref(count)) or count.value == 0:
+            raise RuntimeError("no EGL devices found")
+
+        errors = []
+        fallback_result = None
+        for index, device in enumerate(devices[:count.value]):
+            display = ctypes.c_void_p(egl.eglGetPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, device, None))
+            if not display or not egl.eglInitialize(display, None, None):
+                errors.append(f"EGL device {index}: initialization failed (0x{egl.eglGetError():x})")
+                continue
+            context = ctypes.c_void_p()
+            try:
+                if not egl.eglBindAPI(EGL_OPENGL_API):
+                    errors.append(f"EGL device {index}: eglBindAPI failed (0x{egl.eglGetError():x})")
+                    continue
+                attrs = (ctypes.c_int * 3)(0x3040, 0x0008, EGL_NONE)
+                config = ctypes.c_void_p()
+                config_count = ctypes.c_int(0)
+                # Match the successful standalone probe: attempt context creation
+                # even if EGL's config count/boolean result is unexpectedly zero.
+                egl.eglChooseConfig(display, attrs, ctypes.byref(config), 1, ctypes.byref(config_count))
+                context = ctypes.c_void_p(egl.eglCreateContext(display, config, EGL_NO_CONTEXT, None))
+                if not context:
+                    errors.append(
+                        f"EGL device {index}: context creation failed "
+                        f"(configs={config_count.value}, error=0x{egl.eglGetError():x})"
+                    )
+                    continue
+                if not egl.eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context):
+                    errors.append(f"EGL device {index}: eglMakeCurrent failed (0x{egl.eglGetError():x})")
+                    continue
+
+                gl.glGetString.restype = ctypes.c_char_p
+                gl.glGetString.argtypes = [ctypes.c_uint]
+                version = gl.glGetString(0x1F02)
+                vendor = gl.glGetString(0x1F00)
+                renderer = gl.glGetString(0x1F01)
+                if not version:
+                    errors.append(f"EGL device {index}: glGetString(GL_VERSION) returned NULL")
+                    continue
+
+                drm_path = None
+                if query_string:
+                    raw_path = query_string(device, EGL_DRM_DEVICE_FILE_EXT)
+                    drm_path = raw_path.decode("utf-8", "replace") if raw_path else None
+                pci = _drm_pci_address(drm_path)
+                result = {
+                    "available": True,
+                    "version": version.decode("utf-8", "replace"),
+                    "vendor": vendor.decode("utf-8", "replace") if vendor else None,
+                    "renderer": renderer.decode("utf-8", "replace") if renderer else None,
+                    "egl_device_index": index,
+                    "drm_device": drm_path,
+                    "pci_address": pci,
+                    "matches_target_gpu": bool(target_pci and pci == target_pci.lower()),
+                    "device_count": count.value,
+                }
+                if not target_pci or result["matches_target_gpu"]:
+                    return result
+                if fallback_result is None:
+                    fallback_result = result
+            finally:
+                if context:
+                    try:
+                        egl.eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)
+                    except Exception:
+                        pass
+                    try:
+                        egl.eglDestroyContext(display, context)
+                    except Exception:
+                        pass
+                egl.eglTerminate(display)
+        if fallback_result is not None:
+            return fallback_result
+        raise RuntimeError("; ".join(errors) if errors else "no EGL device produced an OpenGL context")
+    except Exception as exc:
+        return {"available": False, "version": None, "error": str(exc)}
 
 
-def collect_identity(s):
-    fields = 'name,uuid,pci.bus_id,driver_version,vbios_version,memory.total'
+def _cl_string(cl, device, param):
+    size = ctypes.c_size_t(0)
+    status = cl.clGetDeviceInfo(device, param, 0, None, ctypes.byref(size))
+    if status != 0 or size.value == 0:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    status = cl.clGetDeviceInfo(device, param, size.value, buffer, None)
+    return buffer.value.decode("utf-8", "replace").strip() if status == 0 else None
+
+
+def _opencl_versions():
     try:
-        name, uuid, bus, driver, vbios, vram = _nvidia_query(fields, s['timeout_ms'])
-        try:
-            max_gen, max_width, cur_gen, cur_width = _nvidia_query('pcie.link.gen.max,pcie.link.width.max,pcie.link.gen.current,pcie.link.width.current', s['timeout_ms'])
-        except (OSError, RuntimeError, TimeoutError):
-            max_gen = max_width = cur_gen = cur_width = None
-        info = _pci_details(bus)
-        values = {
-            'graphics.gpu.available': metric(True, 'bool'),
-            'graphics.gpu.name': metric(name, 'text'),
-            'graphics.gpu.uuid': metric(uuid, 'text'),
-            'graphics.gpu.pci': metric(info, 'json'),
-            'graphics.gpu.driver_version': metric(driver, 'text'),
-            'graphics.gpu.vbios_version': metric(vbios, 'text'),
-            'graphics.gpu.vram_total_mib': metric(_numeric_value(vram), 'MiB'),
-            'graphics.gpu.pcie_link': metric({'current_generation': _numeric_value(cur_gen), 'current_width': _numeric_value(cur_width), 'maximum_generation': _numeric_value(max_gen), 'maximum_width': _numeric_value(max_width)}, 'json'),
-        }
-    except (OSError, RuntimeError, TimeoutError) as exc:
-        values = {
-            'graphics.gpu.available': metric(False, 'bool'), 'graphics.gpu.name': metric(None, 'text'), 'graphics.gpu.uuid': metric(None, 'text'),
-            'graphics.gpu.pci': metric({'error': str(exc)}, 'json'), 'graphics.gpu.driver_version': metric(None, 'text'),
-            'graphics.gpu.vbios_version': metric(None, 'text'), 'graphics.gpu.vram_total_mib': metric(None, 'MiB'),
-            'graphics.gpu.pcie_link': metric({}, 'json'),
-        }
-        # Preserve a readable per-metric failure without failing unrelated jobs.
-        values['graphics.gpu.name']['error'] = str(exc)
-    return values
+        cl = ctypes.CDLL("libOpenCL.so.1")
+        cl.clGetPlatformIDs.restype = ctypes.c_int
+        cl.clGetPlatformIDs.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint)]
+        cl.clGetPlatformInfo.restype = ctypes.c_int
+        cl.clGetPlatformInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        cl.clGetDeviceIDs.restype = ctypes.c_int
+        cl.clGetDeviceIDs.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint)]
+        cl.clGetDeviceInfo.restype = ctypes.c_int
+        cl.clGetDeviceInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+
+        count = ctypes.c_uint(0)
+        status = cl.clGetPlatformIDs(0, None, ctypes.byref(count))
+        if status != 0:
+            raise RuntimeError(f"clGetPlatformIDs returned {status}")
+        if count.value == 0:
+            return {"available": False, "platforms": [], "error": "no OpenCL platforms found"}
+        platforms = (ctypes.c_void_p * count.value)()
+        status = cl.clGetPlatformIDs(count.value, platforms, None)
+        if status != 0:
+            raise RuntimeError(f"clGetPlatformIDs enumeration returned {status}")
+
+        values = []
+        for index, platform in enumerate(platforms):
+            size = ctypes.c_size_t(0)
+            status = cl.clGetPlatformInfo(platform, 0x0901, 0, None, ctypes.byref(size))
+            version = None
+            if status == 0 and size.value:
+                buffer = ctypes.create_string_buffer(size.value)
+                status = cl.clGetPlatformInfo(platform, 0x0901, size.value, buffer, None)
+                version = buffer.value.decode("utf-8", "replace").strip() if status == 0 else None
+            platform_name = None
+            size = ctypes.c_size_t(0)
+            if cl.clGetPlatformInfo(platform, 0x0902, 0, None, ctypes.byref(size)) == 0 and size.value:
+                buffer = ctypes.create_string_buffer(size.value)
+                if cl.clGetPlatformInfo(platform, 0x0902, size.value, buffer, None) == 0:
+                    platform_name = buffer.value.decode("utf-8", "replace").strip()
+
+            device_count = ctypes.c_uint(0)
+            device_status = cl.clGetDeviceIDs(platform, 0xFFFFFFFFFFFFFFFF, 0, None, ctypes.byref(device_count))
+            devices = []
+            if device_status == 0 and device_count.value:
+                handles = (ctypes.c_void_p * device_count.value)()
+                device_status = cl.clGetDeviceIDs(platform, 0xFFFFFFFFFFFFFFFF, device_count.value, handles, None)
+                if device_status == 0:
+                    for device in handles:
+                        dtype = ctypes.c_uint64(0)
+                        cl.clGetDeviceInfo(device, 0x1000, ctypes.sizeof(dtype), ctypes.byref(dtype), None)
+                        mem = ctypes.c_uint64(0)
+                        cl.clGetDeviceInfo(device, 0x101F, ctypes.sizeof(mem), ctypes.byref(mem), None)
+                        type_names = [name for bit, name in ((1, "default"), (2, "cpu"), (4, "gpu"), (8, "accelerator")) if dtype.value & bit]
+                        devices.append({
+                            "name": _cl_string(cl, device, 0x102B),
+                            "vendor": _cl_string(cl, device, 0x102C),
+                            "version": _cl_string(cl, device, 0x102F),
+                            "type": type_names or ["unknown"],
+                            "global_memory_mib": round(mem.value / 1048576, 2),
+                        })
+            values.append({
+                "index": index, "name": platform_name, "version": version,
+                "devices": devices,
+                "error": None if device_status in (0, -1) else f"clGetDeviceIDs returned {device_status}",
+            })
+        return {"available": True, "platforms": values}
+    except OSError as exc:
+        return {"available": False, "platforms": [], "error": str(exc)}
+    except Exception as exc:
+        return {"available": False, "platforms": [], "error": str(exc)}
 
 
-def _parse_glxinfo(text):
-    result = {}
+def _parse_vaapi(text):
+    driver_match = re.search(r"Driver version:\s*(.+)", text)
+    profiles = []
     for line in text.splitlines():
-        m = re.match(r'\s*(OpenGL vendor string|OpenGL renderer string|OpenGL version string|OpenGL core profile version string|OpenGL shading language version string):\s*(.*)', line)
-        if m:
-            result[m.group(1).replace(' string', '').lower().replace(' ', '_')] = m.group(2).strip()
-    return result
-
-
-def _parse_vulkan(text):
-    # Keep a compact, useful summary rather than the enormous full vulkaninfo dump.
-    result = {'instance_version': None, 'devices': []}
-    m = re.search(r'Vulkan Instance Version:\s*(\S+)', text)
-    if m:
-        result['instance_version'] = m.group(1)
-    blocks = re.split(r'GPU\d+:', text)
-    for block in blocks[1:]:
-        device = {}
-        for key, pattern in {
-            'name': r'deviceName\s*=\s*(.+)', 'type': r'deviceType\s*=\s*(.+)',
-            'api_version': r'apiVersion\s*=\s*(.+)', 'driver_version': r'driverVersion\s*=\s*(.+)',
-            'vendor_id': r'vendorID\s*=\s*(.+)', 'device_id': r'deviceID\s*=\s*(.+)',
-        }.items():
-            m = re.search(pattern, block)
-            if m: device[key] = m.group(1).strip()
-        if device: result['devices'].append(device)
-    return result
-
-
-def collect_apis(s):
-    timeout = max(250, s['timeout_ms'] // 3)
-    cl, cl_err = _optional_command(['clinfo'], timeout)
-    if cl is None:
-        opencl = {'available': False, 'platforms': [], 'error': cl_err}
-    else:
-        opencl = {'available': True, 'summary': cl[:24000]}
-    gl, gl_err = _optional_command(['glxinfo', '-B'], timeout)
-    if gl is None:
-        opengl = {'available': False, 'details': {}, 'error': gl_err}
-    else:
-        opengl = {'available': True, 'details': _parse_glxinfo(gl)}
-    vk, vk_err = _optional_command(['vulkaninfo', '--summary'], timeout)
-    if vk is None:
-        vulkan = {'available': False, 'details': {}, 'error': vk_err}
-    else:
-        vulkan = {'available': True, 'details': _parse_vulkan(vk)}
-    return {'graphics.opencl': metric(opencl, 'json'), 'graphics.opengl': metric(opengl, 'json'), 'graphics.vulkan': metric(vulkan, 'json')}
+        match = re.search(r"VAProfile([A-Za-z0-9_]+)\s*:\s*VAEntrypoint([A-Za-z0-9_]+)", line)
+        if match:
+            profiles.append({"profile": match.group(1), "entrypoint": match.group(2)})
+    return {"available": True, "driver": driver_match.group(1).strip() if driver_match else None, "profiles": profiles}
 
 
 def _parse_ffmpeg_list(text):
-    """Return codec names from FFmpeg's six-column encoder/decoder listing."""
     codecs = []
-    flag_pattern = re.compile(r'\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+(\S+)\s+')
+    pattern = re.compile(r"^\s*([VAS\.][F\.][S\.][X\.][B\.][D\.])\s+(\S+)(?:\s|$)")
     for line in text.splitlines():
-        match = flag_pattern.match(line)
-        if match and match.group(1) != '=':
-            codecs.append(match.group(1))
+        match = pattern.match(line)
+        if match and match.group(2) != "=":
+            codecs.append(match.group(2))
     return codecs
 
 
-def collect_video(s):
-    timeout = max(250, s['timeout_ms'] // 3)
+def _video_capabilities(settings):
+    timeout = max(250, settings["timeout_ms"] // 3)
+    device = settings.get("vaapi_device", "/dev/dri/renderD128")
     try:
-        proc = subprocess.run(['vainfo', '--display', 'drm', '--device', s.get('vaapi_device', '/dev/dri/renderD128')], capture_output=True, text=True, timeout=max(timeout, 50) / 1000, check=False)
+        proc = subprocess.run(["vainfo", "--display", "drm", "--device", device], capture_output=True,
+                              text=True, timeout=timeout / 1000, check=False)
         if proc.returncode == 0:
-            va = (proc.stdout + '\n' + proc.stderr).strip()
-            va_err = None
+            vaapi = _parse_vaapi((proc.stdout + "\n" + proc.stderr).strip())
         else:
-            va = None
-            va_err = f'vainfo exited with status {proc.returncode}: {proc.stderr.strip()}'
+            vaapi = {"available": False, "driver": None, "profiles": [],
+                     "error": f"vainfo exited {proc.returncode}: {proc.stderr.strip()}"}
     except (OSError, subprocess.TimeoutExpired) as exc:
-        va, va_err = None, f'vainfo: {exc}'
-    if va is None:
-        va_info = {'available': False, 'driver': None, 'profiles': [], 'error': va_err}
-    else:
-        driver_match = re.search(r'Driver version:\s*(.+)', va)
-        profiles = []
-        for line in va.splitlines():
-            m = re.search(r'VAProfile([A-Za-z0-9_]+)\s*:\s*VAEntrypoint([A-Za-z0-9_]+)', line)
-            if m:
-                profiles.append({'profile': m.group(1), 'entrypoint': m.group(2)})
-        va_info = {'available': True, 'driver': driver_match.group(1).strip() if driver_match else None, 'profiles': profiles}
-    ff, ff_err = _optional_command(['ffmpeg', '-hide_banner', '-encoders'], timeout)
-    if ff is None:
-        ffmpeg = {'available': False, 'encoders': [], 'error': ff_err}
-    else:
-        ffmpeg = {'available': True, 'encoders': _parse_ffmpeg_list(ff)}
-    dec, dec_err = _optional_command(['ffmpeg', '-hide_banner', '-decoders'], timeout)
-    if dec is None:
-        ffmpeg['decoders_available'] = False
-        ffmpeg['decoders_error'] = dec_err
-        ffmpeg['decoders'] = []
-    else:
-        ffmpeg['decoders_available'] = True
-        ffmpeg['decoders'] = _parse_ffmpeg_list(dec)
-    return {'graphics.video.vaapi': metric(va_info, 'json'), 'graphics.video.ffmpeg': metric(ffmpeg, 'json')}
+        vaapi = {"available": False, "driver": None, "profiles": [], "error": str(exc)}
+    enc, enc_error = _optional_command(["ffmpeg", "-hide_banner", "-encoders"], timeout)
+    dec, dec_error = _optional_command(["ffmpeg", "-hide_banner", "-decoders"], timeout)
+    ffmpeg = {"available": enc is not None, "encoders": _parse_ffmpeg_list(enc or ""),
+              "decoders_available": dec is not None, "decoders": _parse_ffmpeg_list(dec or ""),
+              "capability_scope": "compiled_in"}
+    if enc_error:
+        ffmpeg["error"] = enc_error
+    if dec_error:
+        ffmpeg["decoders_error"] = dec_error
+    return {"graphics.video.vaapi": metric(vaapi, "json"), "graphics.video.ffmpeg": metric(ffmpeg, "json")}
+
+
+def collect_static(settings):
+    timings = {}
+    started = time.perf_counter()
+
+    target_pci = _target_gpu_pci()
+
+    t = time.perf_counter()
+    vulkan = _vulkan_version()
+    timings["vulkan_ms"] = round((time.perf_counter() - t) * 1000, 3)
+
+    t = time.perf_counter()
+    opengl = _opengl_version(target_pci)
+    timings["opengl_ms"] = round((time.perf_counter() - t) * 1000, 3)
+
+    t = time.perf_counter()
+    opencl = _opencl_versions()
+    timings["opencl_ms"] = round((time.perf_counter() - t) * 1000, 3)
+
+    t = time.perf_counter()
+    video = _video_capabilities(settings)
+    timings["video_ms"] = round((time.perf_counter() - t) * 1000, 3)
+
+    values = {
+        "graphics.vulkan": metric(vulkan, "json"),
+        "graphics.opengl": metric(opengl, "json"),
+        "graphics.opencl": metric(opencl, "json"),
+    }
+    values.update(video)
+    timings["total_ms"] = round((time.perf_counter() - started) * 1000, 3)
+    values["graphics.collection_timings_ms"] = metric(timings, "json")
+    return values

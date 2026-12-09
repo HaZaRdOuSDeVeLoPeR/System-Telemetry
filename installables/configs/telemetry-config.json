@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "global": {
     "scheduler_resolution_ms": 1000,
     "config_reload_interval_ms": 60000,
@@ -8,14 +8,16 @@
     "lock_path": "/run/system-telemetry/collector.lock",
     "nvme_device": "/dev/nvme0",
     "nvme_sysfs_name": "auto",
-    "lact_socket": "/run/lactd.sock",
     "cpu_utilization_sample_ms": 500,
     "cpu_power_sample_ms": 500,
     "network_include_mac": false,
     "network_include_wifi_identity": false,
     "network_include_ip_addresses": true,
     "vaapi_device": "/dev/dri/renderD128",
-    "cpu_sensors": {}
+    "cpu_sensors": {},
+    "gpu_sensors": {},
+    "lact_socket": "/run/lactd.sock",
+    "lact_timeout_ms": 250
   },
   "jobs": {
     "cpu_static": {
@@ -42,16 +44,22 @@
       "interval_ms": 60000,
       "timeout_ms": 2500
     },
-    "memory_dynamic": {
+    "graphics_static": {
       "enabled": true,
-      "function": "memory.collect_dynamic",
-      "interval_ms": 5000,
-      "timeout_ms": 500
+      "function": "graphics.collect_static",
+      "interval_ms": 600000,
+      "timeout_ms": 12000
     },
     "memory_static": {
       "enabled": true,
       "function": "memory.collect_static",
       "interval_ms": 60000,
+      "timeout_ms": 500
+    },
+    "memory_dynamic": {
+      "enabled": true,
+      "function": "memory.collect_dynamic",
+      "interval_ms": 5000,
       "timeout_ms": 500
     },
     "nvme_temperature": {
@@ -65,24 +73,6 @@
       "function": "nvme.collect_health",
       "interval_ms": 600000,
       "timeout_ms": 6000
-    },
-    "graphics_identity": {
-      "enabled": true,
-      "function": "graphics.collect_identity",
-      "interval_ms": 600000,
-      "timeout_ms": 4000
-    },
-    "graphics_apis": {
-      "enabled": true,
-      "function": "graphics.collect_apis",
-      "interval_ms": 600000,
-      "timeout_ms": 12000
-    },
-    "graphics_video": {
-      "enabled": true,
-      "function": "graphics.collect_video",
-      "interval_ms": 600000,
-      "timeout_ms": 12000
     },
     "network_inventory": {
       "enabled": true,

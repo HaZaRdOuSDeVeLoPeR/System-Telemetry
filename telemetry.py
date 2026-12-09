@@ -16,12 +16,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from collectors.registry import FUNCTIONS, OUTPUTS, OPTIONAL_OUTPUTS
+from helpers.registry import FUNCTIONS, OUTPUTS, OPTIONAL_OUTPUTS
 
-VERSION = '2.4.0'
-CONFIG_VERSION = 2
-CACHE_SCHEMA_VERSION = 1
+VERSION = '2.5.0'
+CONFIG_VERSION = 3
+CACHE_SCHEMA_VERSION = 2
 DEFAULT_CONFIG = Path('/etc/system-telemetry/telemetry-config.json')
 STOP = False
 
@@ -72,6 +71,22 @@ def validate_config(c):
                 raise ValueError(f'global.cpu_sensors.power.unit must be one of {sorted(allowed_units)} for {sensor_type}')
         elif not isinstance(sensor_config, str) or not sensor_config.strip():
             raise ValueError(f'global.cpu_sensors.{alias} must be a non-empty sensor identifier')
+
+    gpu_sensors = g.get('gpu_sensors', {})
+    if not isinstance(gpu_sensors, dict):
+        raise ValueError('global.gpu_sensors must be an object')
+    unknown_gpu_sensors = set(gpu_sensors) - {'hotspot', 'memory', 'voltage'}
+    if unknown_gpu_sensors:
+        raise ValueError(f'global.gpu_sensors contains unsupported metric aliases: {sorted(unknown_gpu_sensors)}')
+    for alias, sensor_id in gpu_sensors.items():
+        if not isinstance(sensor_id, str) or not sensor_id.strip():
+            raise ValueError(f'global.gpu_sensors.{alias} must be a non-empty LACT sensor key')
+    lact_socket = g.get('lact_socket', '/run/lactd.sock')
+    if not isinstance(lact_socket, str) or not lact_socket.strip():
+        raise ValueError('global.lact_socket must be a non-empty path')
+    lact_timeout = g.get('lact_timeout_ms', 250)
+    if type(lact_timeout) is not int or not 50 <= lact_timeout <= 5000:
+        raise ValueError('global.lact_timeout_ms must be an integer from 50 to 5000')
 
     for key, default, lo, hi in [
         ('scheduler_resolution_ms', 100, 25, 5000),

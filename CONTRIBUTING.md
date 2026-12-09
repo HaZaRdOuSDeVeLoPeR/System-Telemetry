@@ -7,14 +7,14 @@ commands or filesystem assumptions in runtime code.
 ## Development checks
 
 ```sh
-python3 -m compileall -q telemetry.py collectors tests
+python3 -m compileall -q telemetry.py collectors helpers tools tests
 python3 telemetry.py --config installables/configs/telemetry-config.json --check-config
-python3 -m unittest discover -s tests -v
+python3 -m pytest -q
 ```
 
 ## Collector conventions
 
-- Register every collector in `collectors/registry.py` and define its complete
+- Register every collector in `helpers/registry.py` and define its complete
   output metric set in `OUTPUTS`.
 - Return `{metric_id: {"value": value, "unit": unit}}`.
 - Treat unavailable hardware/fields as unavailable (`None` or a clear collector

@@ -1,8 +1,12 @@
-## Unreleased
+## v2.5.0
 
-- Expand static GPU telemetry with useful identity, VRAM type/vendor, VBIOS, and power-limit metadata from LACT; optional metadata remains null when unavailable.
-- Move the current GPU power limit to dynamic telemetry; retain supported minimum, maximum, and default limits in static telemetry.
-- Remove the redundant raw GPU device snapshot and narrow supplementary GPU sensors to primary temperature readings.
+- **GPU telemetry overhaul:** Replaced general LACT polling and `nvidia-smi` dependencies with direct NVML access, adding GPU temperatures, clocks, power, energy, memory, fan RPM, encoder/decoder utilization, PCIe throughput and throttle telemetry.
+- **Graphics telemetry consolidation:** Merged GPU identity, graphics API and video capabilities into `graphics_static`, using direct Vulkan, OpenGL, EGL and OpenCL library queries. Removed duplicate GPU inventory.
+- **Optional LACT integration:** Retained LACT only for configured GPU hotspot, VRAM temperature and core-voltage readings. Removed its systemd dependency.
+- **Improved GPU detection:** Added shared NVML lifecycle and device handling, native NVML fallbacks, PCI sysfs integration and improved memory accounting.
+- **Configuration v3:** Added configurable GPU sensor mappings, safer configuration upgrades and hardware-independent defaults.
+- **Installer and testing improvements:** Preserve existing configurations, improve upgrade safety and restrict default pytest discovery to automated tests.
+- **Documentation and cleanup:** Updated metric definitions, project documentation, installation files and diagnostic tools.
 
 # Changelog
 

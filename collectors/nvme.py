@@ -3,8 +3,14 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
-from .common import metric, run_command
+
+ROOT = str(Path(__file__).resolve().parents[1])
+if ROOT not in sys.path:
+	sys.path.insert(0, ROOT)
+
+from helpers.common import metric, run_command
 
 
 def _controllers(settings):

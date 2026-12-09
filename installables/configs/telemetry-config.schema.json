@@ -10,7 +10,7 @@
   ],
   "properties": {
     "version": {
-      "const": 2
+      "const": 3
     },
     "global": {
       "type": "object",
@@ -55,10 +55,6 @@
           "type": "string",
           "minLength": 1
         },
-        "lact_socket": {
-          "type": "string",
-          "minLength": 1
-        },
         "cpu_utilization_sample_ms": {
           "type": "integer",
           "minimum": 25,
@@ -82,6 +78,36 @@
           "type": "string",
           "minLength": 1
         },
+        "gpu_sensors": {
+          "type": "object",
+          "description": "Exact LACT device_stats keys for optional GPU hotspot and memory temperatures; set voltage to \"gpu\" to enable the optional GPU core-voltage reading.",
+          "additionalProperties": false,
+          "properties": {
+            "hotspot": {
+              "type": "string",
+              "minLength": 1
+            },
+            "memory": {
+              "type": "string",
+              "minLength": 1
+            },
+            "voltage": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "lact_socket": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/run/lactd.sock"
+        },
+        "lact_timeout_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 5000,
+          "default": 250
+        },
         "cpu_sensors": {
           "type": "object",
           "description": "Exact lm-sensors identifiers mapped to optional CPU telemetry metrics.",
@@ -100,21 +126,55 @@
                 {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["sensor", "sensor-type", "unit"],
+                  "required": [
+                    "sensor",
+                    "sensor-type",
+                    "unit"
+                  ],
                   "properties": {
-                    "sensor": {"type": "string", "minLength": 1},
-                    "sensor-type": {"const": "energy"},
-                    "unit": {"enum": ["uJ", "mJ", "J", "kJ", "Wh", "kWh"]}
+                    "sensor": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "sensor-type": {
+                      "const": "energy"
+                    },
+                    "unit": {
+                      "enum": [
+                        "uJ",
+                        "mJ",
+                        "J",
+                        "kJ",
+                        "Wh",
+                        "kWh"
+                      ]
+                    }
                   }
                 },
                 {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["sensor", "sensor-type", "unit"],
+                  "required": [
+                    "sensor",
+                    "sensor-type",
+                    "unit"
+                  ],
                   "properties": {
-                    "sensor": {"type": "string", "minLength": 1},
-                    "sensor-type": {"const": "wattage"},
-                    "unit": {"enum": ["uW", "mW", "W", "kW"]}
+                    "sensor": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "sensor-type": {
+                      "const": "wattage"
+                    },
+                    "unit": {
+                      "enum": [
+                        "uW",
+                        "mW",
+                        "W",
+                        "kW"
+                      ]
+                    }
                   }
                 }
               ]

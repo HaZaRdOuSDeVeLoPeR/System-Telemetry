@@ -1,8 +1,8 @@
 # System Telemetry
 
-**Version:** 2.4.0
+**Version:** 2.5.0
 **Platform:** Linux
-**Runtime:** Python 3.10+ (standard library)
+**Runtime:** Python 3.10+ (standard library; optional `nvidia-ml-py` for NVIDIA GPU telemetry)
 **Service manager:** systemd system service (machine-wide)
 
 System Telemetry is a lightweight, modular, distribution-independent Linux
@@ -145,7 +145,7 @@ execution. Those metrics therefore share one schedule and one timeout.
 The scheduler does not contain a fixed list of job IDs or collector
 functions. It reads the job definitions from configuration and resolves
 function names only through the explicit allow-listed registry in
-`collectors/registry.py`. It does not execute arbitrary function names
+`helpers/registry.py`. It does not execute arbitrary function names
 from configuration.
 
 ### Thread-pool workers and concurrency
@@ -212,15 +212,18 @@ system-telemetry/
 ├── telemetry.py
 ├── collectors/
 │   ├── __init__.py
-│   ├── common.py
-│   ├── registry.py
 │   ├── cpu.py
 │   ├── gpu.py
-│   ├── memory.py
-│   ├── nvme.py
-│   ├── sensors.py
 │   ├── graphics.py
-│   └── network.py
+│   ├── memory.py
+│   ├── network.py
+│   ├── nvme.py
+│   └── sensors.py
+├── helpers/
+│   ├── common.py
+│   ├── lact.py
+│   ├── nvml.py
+│   └── registry.py
 ├── installables/
 │   ├── configs/
 │   │   ├── telemetry-config.json
@@ -229,6 +232,11 @@ system-telemetry/
 │   ├── service/
 │   │   └── system-telemetry.service
 ├── tests/
+├── tools/
+│   ├── test_lact.py
+│   └── test_nvml.py
+├── pytest.ini
+├── requirements.txt
 ├── install.sh
 ├── uninstall.sh
 ├── LICENSE
@@ -241,16 +249,21 @@ system-telemetry/
 | File | Purpose |
 |---|---|
 | `telemetry.py` | Configuration validation, scheduling, worker lifecycle, timeout handling, result validation, cache writing, and CLI entry point |
-| `collectors/registry.py` | Explicit function allow-list and expected metric/unit definitions |
-| `collectors/common.py` | Shared subprocess and metric helpers |
+| `helpers/registry.py` | Explicit function allow-list and expected metric/unit definitions |
+| `helpers/common.py` | Shared subprocess and metric helpers |
 | `collectors/cpu.py` | static and dynamic CPU telemetry collectors |
-| `collectors/gpu.py` | GPU dynamic and static telemetry via LACT |
+| `collectors/gpu.py` | NVIDIA GPU static/dynamic telemetry through direct NVML and sysfs/hwmon |
+| `helpers/nvml.py` | Shared NVML initialization, device discovery, direct query helpers and error isolation |
 | `collectors/memory.py` | RAM and swap collectors |
 | `collectors/nvme.py` | NVMe temperature and SMART health via `nvme-cli` |
 | `collectors/sensors.py` | General numeric lm-sensors readings |
-| `collectors/graphics.py` | GPU identity, graphics APIs, and video acceleration capabilities |
+| `collectors/graphics.py` | Static graphics API and video capabilities; GPU identity remains in `gpu_static` |
 | `collectors/network.py` | Network interfaces, counters, addressing, Wi-Fi, and public IP |
 | `tests/` | Unit tests for core behavior, collectors, parser behavior, and registry contracts |
+| `tools/test_nvml.py` | Standalone NVML/sysfs diagnostic and sensor-validation harness |
+| `tools/test_lact.py` | Read-only LACT dynamic sensor diagnostic harness |
+| `pytest.ini` | Restricts default pytest discovery to the automated test suite under `tests/` |
+| `requirements.txt` | Python NVML binding dependency (`nvidia-ml-py`) |
 | `telemetry-config.json` | Runtime job and global configuration |
 | `telemetry-config.schema.json` | JSON Schema for configuration structure |
 | `telemetry-schema.json` | JSON Schema for the generated cache |
@@ -261,7 +274,9 @@ The installed layout used by the service is:
 ``` text
 /usr/lib/system-telemetry/
 ├── telemetry.py
-└── collectors/
+├── collectors/
+├── helpers/
+└── tools/
 
 /etc/system-telemetry/
 ├── telemetry-config.json
@@ -290,14 +305,16 @@ cache while the collector is running.
 - **Linux** with the `/proc` and `/sys` virtual filesystems available. The
   collectors read kernel-exposed CPU, memory, network, hardware, and device
   information from these interfaces.
-- **Python 3.10 or newer.** The application itself uses only the Python
-  standard library; no `pip` packages or virtual environment are required.
+- **Python 3.10 or newer.** The core collector uses the Python standard
+  library. NVIDIA GPU telemetry additionally requires the `nvidia-ml-py`
+  distribution (`pynvml` import); systems without NVIDIA GPUs can run without
+  that optional dependency.
 - **systemd** with `systemctl`, because the supplied installer deploys and
   manages a machine-wide system service.
 - **Root privileges for installation and service execution.** The service
   runs as root to read hardware interfaces and device information consistently.
 
-There are no third-party Python runtime dependencies. `jq` is optional and
+The NVIDIA telemetry backend uses the `nvidia-ml-py` Python distribution (imported as `pynvml`) when NVIDIA GPU telemetry is required. The rest of the application uses the Python standard library. `jq` is optional and
 recommended only for convenient command-line inspection of the JSON cache.
 The `jsonschema` Python package is also optional; it is useful if you want to
 validate the published cache against `telemetry-schema.json` using an external
@@ -306,46 +323,34 @@ JSON Schema validator. Neither package is needed to run the collector or use
 
 ### Optional hardware and system utilities
 
-The default configuration enables all 17 jobs, but the external utilities
-below are **feature-specific optional dependencies**. A missing utility makes
+The default configuration enables all 15 jobs. External utilities below are **feature-specific optional dependencies**. A missing utility makes
 the associated metric or job unavailable/stale; it does not prevent the daemon
 or unrelated collectors from running. Install only the tools for the metrics
 you want, or disable jobs that do not apply to your hardware.
 
 | Utility / interface | Used for | Required when |
 | --- | --- | --- |
+| `nvidia-ml-py` (`pynvml`) | Direct NVML access for NVIDIA identity and telemetry | NVIDIA GPU telemetry is desired |
 | `sensors` (`lm-sensors`) | CPU temperature and general numeric hardware sensor readings (`sensors -j`) | at least one `global.cpu_sensors` entry is configured or `sensors_readings` is enabled |
-| `lactd` service and LACT Unix socket | Cross-vendor GPU dynamic telemetry, GPU sensors, fan, clocks, power, and VRAM metrics | LACT GPU telemetry is desired; optional overall |
 | `nvme` (`nvme-cli`) | NVMe SMART/Health log in JSON, including endurance and lifetime counters; fallback NVMe temperature | NVMe health job is enabled, or sysfs temperature is unavailable |
-| `nvidia-smi` (`nvidia-utils` on Arch) | NVIDIA GPU identity, driver/VBIOS, PCIe link, and VRAM identity information | NVIDIA identity probing is desired |
 | `lspci` (`pciutils`) | PCI device names and identifiers for network adapter inventory | PCI names in network inventory are desired |
 | `ip` (`iproute2`) | Interface addresses and default IPv4/IPv6 routes | Network addressing details are desired |
 | `iw` (`iw`) | Wireless interface and Wi-Fi link information | Wi-Fi telemetry is desired |
 | `curl` | Public IPv4/IPv6 lookup through ipify | Public IP telemetry is enabled |
-| `clinfo` | OpenCL platform/device information | OpenCL capability reporting is desired |
-| `glxinfo` (`mesa-utils`) | OpenGL renderer and version information | OpenGL capability reporting is desired |
-| `vulkaninfo` (`vulkan-tools`) | Vulkan instance and device information | Vulkan capability reporting is desired |
+| `libvulkan.so.1` | Vulkan instance-version query through direct `ctypes` calls | Vulkan capability reporting is desired |
+| `libEGL.so.1`, `libOpenGL.so.0` | Headless EGL/OpenGL version query through direct `ctypes` calls | OpenGL capability reporting is desired |
+| `libOpenCL.so.1` | OpenCL platform-version query through direct `ctypes` calls | OpenCL capability reporting is desired |
 | `vainfo` (`libva-utils`) | VA-API profiles and entrypoints | VA-API capability reporting is desired |
 | `ffmpeg` | Available software/hardware encoders and decoders | Codec capability reporting is desired |
 | `/proc/stat`, `/proc/meminfo` | CPU utilization, RAM, and swap readings | Provided by the Linux kernel; no package required |
 | `/sys/class/nvme`, `/sys/class/hwmon`, `/sys/class/net`, `/sys/bus/pci` | NVMe, sensor, network, and PCI device discovery/readings | Provided by the Linux kernel; availability depends on hardware and drivers |
 
-LACT is an optional daemon integration rather than a command-line executable
-invoked by the collector. Install LACT using your distribution's package and,
-when GPU telemetry is wanted, enable its daemon (the service is commonly named
-`lactd.service`):
-
-```sh
-sudo systemctl enable --now lactd
-```
-
-The default socket is `/run/lactd.sock`; set `global.lact_socket` if your
-installation uses another path. System Telemetry has a weak `Wants=` dependency
-on `lactd.service`, but intentionally does not order itself after LACT because
-LACT's own `After=multi-user.target` ordering can otherwise create a systemd
-dependency cycle. The collector starts independently and retries GPU collection
-when the socket becomes available. If LACT is not installed, other telemetry
-continues unaffected.
+NVIDIA telemetry talks directly to NVML through `pynvml`; it does not use
+`nvidia-smi` or another command-line GPU monitoring wrapper. LACT is an optional
+read-only socket fallback for explicitly configured hotspot/VRAM temperatures
+only. The NVML binding is optional on systems without NVIDIA GPUs. Unsupported
+NVML functions or sensors produce null metric values rather than fabricated
+readings.
 
 ### Example packages on Arch-based distributions
 
@@ -353,15 +358,10 @@ Package names differ across distributions. On Arch-based systems, the common
 packages corresponding to the optional utilities above are:
 
 ```sh
-sudo pacman -S lm_sensors nvme-cli pciutils iproute2 iw curl \
-  clinfo mesa-utils vulkan-tools libva-utils ffmpeg
+sudo pacman -S lm_sensors nvme-cli pciutils iproute2 iw curl libva-utils ffmpeg python-nvidia-ml-py
 ```
 
-Install `lact` separately if you want LACT GPU telemetry. Install `nvidia-utils`
-if you want the NVIDIA-specific identity/PCIe probe (`nvidia-smi`). These
-packages are examples, not hard dependencies of the application; equivalent
-packages or utilities can be used on other distributions. The installer does
-not invoke a package manager or install system dependencies automatically.
+Install the `nvidia-ml-py` Python package in the Python environment used by the service (on Arch, use a distribution package if available, or install it into an appropriately managed system Python environment). NVIDIA driver packages provide `libnvidia-ml.so.1`. The installer does not invoke a package manager or install Python dependencies automatically.
 
 ### NVMe SMART access
 
@@ -383,9 +383,9 @@ represented as `null`, not zero. Full per-controller output is available in
 Before relying on all metrics, review:
 
 - `global.cpu_sensors` to explicitly map optional CPU temperature, voltage, and power metrics to exact sensor identifiers from `sensors.readings`. It defaults to an empty object.
+- `global.gpu_sensors` to map optional GPU hotspot and VRAM temperature metrics to exact keys from LACT's `device_stats` response, and optionally enable GPU core voltage using its `voltage.gpu` field. It defaults to an empty object; LACT remains optional.
 - `global.nvme_sysfs_name` (defaults to `auto`) and `global.nvme_devices` if
   controller discovery needs an override.
-- `global.lact_socket` if the LACT daemon socket is not `/run/lactd.sock`.
 - The enabled jobs for hardware and utilities available on your machine.
 
 The system service runs as root and invokes `nvme-cli` directly. Install
@@ -411,8 +411,7 @@ The cache is written to:
 /run/system-telemetry/metrics.json
 ```
 
-The supplied configuration defines 17 jobs. The registry currently declares
-80 possible metric outputs across its 17 collector functions; metrics are published
+The supplied configuration defines 15 jobs. The registry declares the available metric outputs across its collector functions; metrics are published
 when their corresponding jobs have run, and some values may be null or absent
 when hardware or optional utilities are unavailable. Some values may be unavailable
 on hardware without the corresponding device, driver, or optional utility.
@@ -430,13 +429,15 @@ sudo ./install.sh
 
 The installer places the application in `/usr/lib/system-telemetry`, the
 configuration and schemas in `/etc/system-telemetry`, and the system unit in
-`/etc/systemd/system`. It installs the default configuration only when no
-runtime configuration exists; otherwise, it preserves the existing one.
-The installer does not migrate settings between releases. For a clean
-version replacement, run the repository's `uninstall.sh`, then run the new
-release's `install.sh`. Uninstallation removes the configuration and runtime
-cache as well as the installed program, so back up any settings you want to
-keep and restore them after installation.
+`/etc/systemd/system`. It preserves an existing version-3 configuration.
+If the existing configuration is older or malformed, it creates a
+timestamped backup and installs the current default configuration; it refuses
+to overwrite a configuration with a newer, unsupported version. This is not
+a settings migration: review the backup and reapply any custom settings to the
+new format. For a clean version replacement, run the repository's
+`uninstall.sh`, then run the new release's `install.sh`. Uninstallation
+removes the configuration and runtime cache as well as the installed program,
+so back up any settings you want to keep and restore them after installation.
 
 The service starts at boot and runs as root; its JSON cache is intentionally
 world-readable at `/run/system-telemetry/metrics.json`. It can contain network
@@ -444,25 +445,17 @@ interface/addressing details, DNS servers, public IP results, and hardware
 health information, so review enabled metrics on multi-user systems.
 
 Install optional utilities for the telemetry you want to collect. In particular,
-`lm-sensors` provides CPU/general sensor readings, LACT provides cross-vendor GPU
-telemetry, and `nvme-cli` provides NVMe health data. For GPU telemetry, install
-LACT using your distribution's package and enable its daemon:
-
-```sh
-sudo systemctl enable --now lactd
-```
-
-The default LACT API socket is `/run/lactd.sock`; override it with `global.lact_socket`
-if your installation uses a different path. When `lactd.service` is installed, the
-System Telemetry unit has a weak `Wants=` dependency but deliberately does not order
-itself after LACT: LACT itself starts after `multi-user.target`, so adding that
-ordering would create a systemd dependency cycle. System Telemetry starts independently
-and retries GPU collection until the LACT socket becomes available. If LACT is not
-installed, other telemetry continues unaffected. The application does not invoke a
-distribution package manager, so installation remains distribution-independent.
+`lm-sensors` provides CPU/general sensor readings, `nvidia-ml-py` provides Python NVML bindings for NVIDIA GPU telemetry, and `nvme-cli` provides NVMe health data. NVIDIA telemetry requires the NVIDIA driver library `libnvidia-ml.so.1` and the `pynvml` Python module. The application does not invoke a distribution package manager, so installation remains distribution-independent.
 
 
 ## Configuration
+
+The installer preserves an existing configuration when its format version is
+3. If an older or malformed configuration is found, it creates a timestamped
+backup before installing the current default. It refuses to overwrite a
+configuration with a version newer than the installer understands. The
+configuration schemas are refreshed on each installation.
+
 
 The runtime configuration is:
 
@@ -472,13 +465,17 @@ The runtime configuration is:
 
 It has three top-level keys:
 
--   `version`: configuration format version; currently `2`.
+-   `version`: configuration format version; currently `3`.
 -   `global`: scheduler and collector-wide settings.
 -   `jobs`: the configured job definitions.
 
 ### Global settings
 
-The supplied configuration uses the following global settings:
+The supplied configuration uses the following global settings. Optional
+CPU and GPU sensor mappings are empty by default so the shipped configuration
+does not assume motherboard-specific `lm-sensors` identifiers or LACT sensor
+names. Add exact identifiers only after inspecting the sensors available on
+the target machine:
 
 | Setting | Current value | Meaning |
 | --- | --- | --- |
@@ -489,9 +486,11 @@ The supplied configuration uses the following global settings:
 | `lock_path` | `/run/system-telemetry/collector.lock` | Single-instance lock file |
 | `nvme_device` | `/dev/nvme0` | Fallback NVMe controller passed to `nvme-cli` |
 | `nvme_devices` | Auto-discovered | Optional explicit list of NVMe controller device paths |
-| `lact_socket` | `/run/lactd.sock` | LACT daemon Unix socket |
 | `nvme_sysfs_name` | `auto` | NVMe controller name used to locate the temperature sensor |
 | `cpu_sensors` | `{}` | Optional exact lm-sensors identifiers for CPU temperature and voltage, plus a typed power-source definition |
+| `gpu_sensors` | `{}` | Optional LACT sensor keys for GPU hotspot/VRAM temperatures and GPU core voltage |
+| `lact_socket` | `/run/lactd.sock` | Optional LACT daemon Unix socket path |
+| `lact_timeout_ms` | `250` | Timeout for each LACT socket request, from 50 to 5000 ms |
 | `cpu_utilization_sample_ms` | `500` | Time between the two `/proc/stat` reads used for one utilization sample |
 | `cpu_power_sample_ms` | `500` | Time between the two `sensors -j` reads used to calculate average power from an energy counter |
 | `network_include_mac` | `false` | Include interface MAC addresses |
@@ -518,10 +517,9 @@ object empty to avoid running `sensors -j` from `cpu_dynamic`. No sensor names
 are auto-detected or assumed.
 
 The configuration schema also constrains string-valued paths and
-hardware identifiers to non-empty strings. Configuration format version 2
-is the current format. The installer does not migrate or rewrite an existing
-configuration; compare it with the current default when preparing a release
-replacement, and explicitly carry forward any settings you want to retain.
+hardware identifiers to non-empty strings. Configuration format version 3 is the current format. The installer backs up
+older configuration files and installs the v3 defaults; carry forward custom
+settings from the timestamped backup as needed.
 
 ### Job settings
 
@@ -550,7 +548,7 @@ Job IDs must match:
 ```
 
 Function names must match the `module.function` form and must exist in
-both `FUNCTIONS` and `OUTPUTS` in `collectors/registry.py`. Each
+both `FUNCTIONS` and `OUTPUTS` in `helpers/registry.py`. Each
 configured job must use a unique function.
 
 ### Current job schedule
@@ -565,15 +563,13 @@ configured job must use a unique function.
 | `memory_static` | `memory.collect_static` | 60 s | 0.5 s |
 | `nvme_temperature` | `nvme.collect_temperature` | 30 s | 1.5 s |
 | `nvme_health` | `nvme.collect_health` | 600 s | 6 s |
-| `graphics_identity` | `graphics.collect_identity` | 600 s | 4 s |
-| `graphics_apis` | `graphics.collect_apis` | 600 s | 12 s |
-| `graphics_video` | `graphics.collect_video` | 600 s | 12 s |
+| `graphics_static` | `graphics.collect_static` | 600 s | 12 s |
 | `network_inventory` | `network.collect_inventory` | 300 s | 4 s |
 | `network_counters` | `network.collect_counters` | 5 s | 2.5 s |
 | `network_addressing` | `network.collect_addressing` | 30 s | 3 s |
 | `network_wifi` | `network.collect_wifi` | 30 s | 3 s |
 | `network_public_ip` | `network.collect_public_ip` | 300 s | 8 s |
-| `sensors_readings` | `sensors.collect_readings` | 30 s | 2.5 s |
+| `sensors_readings` | `sensors.collect_readings` | 5 s | 2.5 s |
 
 Intervals are configured per job, not per individual metric. All metrics
 returned by a function share that job's interval and timeout.
@@ -698,7 +694,7 @@ user login sessions. No lingering configuration is required.
 
 ## Telemetry metrics
 
-The current registry declares **80 possible metric outputs across 17 jobs**. Optional CPU sensor metrics are published only when explicitly configured. Values may be scalar, `null`, or structured JSON objects/lists depending on the metric.
+The current registry declares **98 possible metric outputs across 15 jobs**. Optional CPU sensor metrics are published only when explicitly configured. Values may be scalar, `null`, or structured JSON objects/lists depending on the metric.
 
 ### CPU
 
@@ -832,88 +828,149 @@ Users who do not need the generic catalogue can set
 `jobs.sensors_readings.enabled` to `false` to avoid that separate
 collection. CPU sensor collection remains active for configured metrics.
 
-### GPU telemetry (LACT)
+### GPU telemetry (NVML and sysfs)
 
-| Metric ID | Unit | Description | Collection method | Job / interval |
-|---|---|---|---|---|
-| `gpu.temperature_c` | °C | Primary GPU temperature | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.utilization_pct` | % | GPU utilization percentage | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.vram_used_mib` | MiB | Used GPU memory | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.core_clock_mhz` | MHz | Graphics/core clock (`clocks.gr`) | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.memory_clock_mhz` | MHz | GPU memory clock (`clocks.mem`) | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.power_w` | W | Current GPU power draw | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.name` | text | GPU model name | LACT device list | `gpu_static` / 60 s |
-| `gpu.architecture` | text | GPU architecture family when reported by LACT | LACT device info | `gpu_static` / 60 s |
-| `gpu.vbios_version` | text | GPU VBIOS version | LACT device info | `gpu_static` / 60 s |
-| `gpu.vram_total_mib` | MiB | Total GPU memory | LACT device stats | `gpu_static` / 60 s |
-| `gpu.vram_type` | text | VRAM type, when reported | LACT device info | `gpu_static` / 60 s |
-| `gpu.vram_vendor` | text | VRAM vendor, when reported | LACT device info | `gpu_static` / 60 s |
-| `gpu.power_limit_w` | W | Current configurable GPU power limit | LACT device stats | `gpu_dynamic` / 5 s |
-| `gpu.power_limit_min_w` | W | Minimum supported GPU power limit | LACT device stats | `gpu_static` / 60 s |
-| `gpu.power_limit_max_w` | W | Maximum supported GPU power limit | LACT device stats | `gpu_static` / 60 s |
-| `gpu.power_limit_default_w` | W | Default GPU power limit | LACT device stats | `gpu_static` / 60 s |
-| `gpu.memory_utilization_pct` | % | GPU memory utilization; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.fan_speed_pct` | % | Fan PWM duty percentage derived from current and maximum PWM values | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.performance_state` | index | GPU performance state | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.power_management_mode` | text | GPU Power Management Mode | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.encoder_utilization_pct` | % | Encoder utilization; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.decoder_utilization_pct` | % | Decoder utilization; currently unsupported by LACT device-stats API | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.fan_speed_rpm` | RPM | Fan rotational speed when exposed | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.voltage_mv` | mV | GPU voltage when exposed | LACT query | `gpu_dynamic` / 5 s |
-| `gpu.sensors` | json | Supplementary primary temperature readings (for example hotspot and VRAM); excludes the primary GPU temperature | LACT device stats | `gpu_dynamic` / 5 s |
+NVIDIA GPU telemetry is queried directly through NVML using `pynvml`. Device
+identity and PCI topology are supplemented with Linux sysfs. The collector
+never invokes `nvidia-smi`. NVML is initialized once per collector process and
+the shared backend coordinates initialization across collection workers.
+Unsupported metrics are null; no values are inferred from GPU model names.
 
+For hotspot, NVML is tried first; LACT is an optional, read-only fallback for
+explicitly configured hotspot and VRAM temperature sensors when NVML/sysfs
+cannot provide them. It communicates
+with `/run/lactd.sock` using only the `list_devices` and `device_stats` API
+commands. It does not call `device_info`, query static device/API information,
+change GPU settings, or require `lactd` as a service dependency. If LACT is not
+installed/running, the socket is inaccessible, or a configured key is absent,
+only that optional temperature remains null; NVML metrics continue normally.
 
-Dynamic GPU readings are collected from the LACT daemon over its local Unix socket (`/run/lactd.sock`).
-Static capacity/limit readings are collected separately at a slower
-interval.
+| Metric ID | Unit | Description | Job / interval |
+|---|---|---|---|
+| `gpu.temperature_c` | °C | GPU edge temperature | `gpu_dynamic` / 5 s |
+| `gpu.hotspot_temperature_c` | °C | Optional configured GPU hotspot temperature | `gpu_dynamic` / 5 s |
+| `gpu.memory_temperature_c` | °C | VRAM temperature when NVML, sysfs, or configured LACT sensor exposes it | `gpu_dynamic` / 5 s |
+| `gpu.voltage_v` | V | Optional NVIDIA GPU core voltage from LACT (LACT reports mV; collector converts to V) | `gpu_dynamic` / 5 s |
+| `gpu.sensor_status` | json | Configured temperature/voltage keys, selected source, availability and errors | `gpu_dynamic` / 5 s |
+| `gpu.utilization_pct` | % | GPU utilization | `gpu_dynamic` / 5 s |
+| `gpu.memory_utilization_pct` | % | Percentage of the sample period during which global device memory was being read or written | `gpu_dynamic` / 5 s |
+| `gpu.vram_used_mib` | MiB | Used VRAM | `gpu_dynamic` / 5 s |
+| `gpu.vram_reserved_mib` | MiB | VRAM reserved for driver/firmware use (NVML v2; null when unavailable) | `gpu_dynamic` / 5 s |
+| `gpu.vram_free_mib` | MiB | Free VRAM | `gpu_dynamic` / 5 s |
 
-Additional dynamic fields include `gpu.memory_utilization_pct`,
-`gpu.fan_speed_pct`, `gpu.performance_state`, `gpu.power_management_mode`,
-`gpu.encoder_utilization_pct`, and `gpu.decoder_utilization_pct`. LACT does not currently expose memory utilization or aggregate encoder/decoder utilization through its device-stats API, so these compatibility metrics are null. New fields include `gpu.fan_speed_rpm`, `gpu.voltage_mv`, `gpu.power_limit_w`, and `gpu.sensors`. The current power limit is collected dynamically because it can be changed at runtime. `gpu.sensors` contains only supplementary temperature sensors marked primary by LACT; the primary GPU temperature is published separately. Raw device snapshots and duplicate clock/voltage sensor trees are not published. Unsupported fields are retained as `null`.
+When the native NVML v2 memory API is available, `gpu.vram_used_mib`
+reports the API's allocated-memory `used` field and
+`gpu.vram_reserved_mib` reports the system-reserved amount separately. These
+values are not combined in either metric. If the driver does not expose NVML
+v2, the collector falls back to the legacy memory API; in that case
+`gpu.vram_reserved_mib` is null and the legacy `used` field follows the
+legacy API's combined reserved-plus-allocated accounting.
+| `gpu.core_clock_mhz` | MHz | Graphics clock | `gpu_dynamic` / 5 s |
+| `gpu.sm_clock_mhz` | MHz | Streaming-multiprocessor clock | `gpu_dynamic` / 5 s |
+| `gpu.memory_clock_mhz` | MHz | Memory clock | `gpu_dynamic` / 5 s |
+| `gpu.video_clock_mhz` | MHz | Video clock | `gpu_dynamic` / 5 s |
+| `gpu.power_w` | W | NVML board power usage; on Ada this is averaged over approximately one second | `gpu_dynamic` / 5 s |
+| `gpu.energy_j` | J | Cumulative NVML energy counter, converted from mJ; resets with driver reload | `gpu_dynamic` / 5 s |
+| `gpu.power_limit_w` | W | Enforced power limit | `gpu_dynamic` / 5 s |
+| `gpu.fan_speed_pct` | % | NVML fan speed percentage | `gpu_dynamic` / 5 s |
+| `gpu.fan_speed_rpm` | RPM | Fan RPM from NVML RPM API, with hwmon fallback when exposed | `gpu_dynamic` / 5 s |
+| `gpu.performance_state` | index | NVML performance state | `gpu_dynamic` / 5 s |
+| `gpu.encoder_utilization_pct` | % | NVENC utilization | `gpu_dynamic` / 5 s |
+| `gpu.decoder_utilization_pct` | % | NVDEC utilization | `gpu_dynamic` / 5 s |
+| `gpu.pcie_rx_kb_s` | kB/s | PCIe receive throughput | `gpu_dynamic` / 5 s |
+| `gpu.pcie_tx_kb_s` | kB/s | PCIe transmit throughput | `gpu_dynamic` / 5 s |
+| `gpu.pcie_generation_current` | generation | Current PCIe link generation | `gpu_dynamic` / 5 s |
+| `gpu.pcie_width_current` | lanes | Current PCIe link width | `gpu_dynamic` / 5 s |
+| `gpu.throttle_reasons` | json | Active NVML clock-throttle reason flags | `gpu_dynamic` / 5 s |
+| `gpu.sensors` | json | Supplementary GPU hwmon temperature and fan readings with kernel labels | `gpu_dynamic` / 5 s |
+| `gpu.name` | text | GPU model name | `gpu_static` / 60 s |
+| `gpu.uuid` | text | Stable NVML GPU UUID | `gpu_static` / 60 s |
+| `gpu.pci_bus_id` | text | PCI bus address | `gpu_static` / 60 s |
+| `gpu.driver_version` | text | NVIDIA driver version | `gpu_static` / 60 s |
+| `gpu.architecture` | text | NVML architecture enum when supported | `gpu_static` / 60 s |
+| `gpu.vbios_version` | text | GPU VBIOS version | `gpu_static` / 60 s |
+| `gpu.vram_total_mib` | MiB | Total VRAM | `gpu_static` / 60 s |
+| `gpu.power_limit_min_w` | W | Minimum supported power limit | `gpu_static` / 60 s |
+| `gpu.power_limit_max_w` | W | Maximum supported power limit | `gpu_static` / 60 s |
+| `gpu.power_limit_default_w` | W | Default power limit | `gpu_static` / 60 s |
+| `gpu.pcie` | json | PCI IDs, kernel driver, NUMA node and maximum PCIe link capability | `gpu_static` / 60 s |
 
-If LACT or the GPU driver does not expose a field, the corresponding metric value
-can be `null` while the collection itself succeeds. Consumers should
-handle nullable metric values.
+NVML function availability depends on the GPU, driver and firmware. A function
+may exist in the Python binding but return an NVML unsupported/not-supported
+error for a particular device. The collector treats such a value as unavailable
+and continues collecting other metrics. Power-limit constraints and encoder/
+decoder utilization first use the Python binding and fall back to the equivalent
+native NVML C API when the binding call is unavailable or fails. The collector
+does not spawn `nvidia-smi` for these metrics. The cumulative energy counter is
+not a session energy measurement; it is the driver-provided total energy counter.
 
-Because this is a boot-time system service without a logged-in graphical
-session, the GLX-based `graphics.opengl` probe may report unavailable when no
-X11/Wayland display is present. LACT hardware telemetry, OpenCL, Vulkan, and DRM-based VA-API probes are
-independent of that GLX session limitation.
+**Configuring optional GPU temperature fallbacks**
 
-The `sensors_readings` job also publishes `sensors.readings`, a JSON object
-containing numeric `*_input` readings exposed by `sensors -j`. GPU-specific supplementary temperature readings are sourced from LACT in `gpu.sensors`; the individual scalar GPU metrics are published separately. The general lm-sensors collection remains useful for motherboard, chipset, CPU, fan, voltage, and other exposed readings.
+Inspect the LACT temperature keys for the GPU's PCI address without invoking
+its static `device_info` command:
 
-### Graphics and video capabilities
+```sh
+sudo python3 /usr/lib/system-telemetry/tools/test_lact.py \
+  --pci-bus-id 0000:01:00.0 --pretty
+```
 
-These metrics are collected independently of the fast-changing GPU
-utilization readings. GPU identity is refreshed every ten minutes; API
-and video capability probes are also refreshed every ten minutes because
-they involve relatively expensive driver/runtime initialization.
+Copy the exact keys from `device_stats_temperature_keys` into
+`global.gpu_sensors`. For example:
+
+```json
+{
+  "global": {
+    "gpu_sensors": {
+      "hotspot": "GPU Hotspot",
+      "memory": "VRAM",
+      "voltage": "gpu"
+    },
+    "lact_socket": "/run/lactd.sock",
+    "lact_timeout_ms": 250
+  }
+}
+```
+
+The temperature keys above match the tested RTX 4070 response; other GPUs and
+LACT versions may expose different names. The optional `voltage` entry enables
+LACT's `device_stats.voltage.gpu` reading, reported by LACT in millivolts and
+converted to volts by System Telemetry. Leave it unset if GPU voltage is not
+needed. `gpu.power_w` and `gpu.energy_j` are already collected directly through
+NVML, so no additional LACT power query or energy-sampling delay is needed.
+Leave `gpu_sensors` empty to avoid any LACT socket access. NVML/sysfs remain the
+primary temperature sources; LACT is queried only for configured readings that
+are otherwise unavailable, plus voltage when explicitly enabled.
+`gpu.sensor_status` records each configured key, availability, selected source
+(`nvml`, `sysfs`, or `lact`), and any error. The LACT daemon is optional and is
+not started, enabled, or made a systemd dependency by System Telemetry.
+
+### Graphics and video capabilities (`graphics_static`)
+
+The single `graphics_static` job collects graphics API versions, VA-API
+capabilities and FFmpeg codec inventories. GPU identity and PCIe hardware
+inventory are owned by `gpu_static`. The graphics collector reads the primary
+GPU PCI address internally only to associate the OpenGL context with the
+correct device. Vulkan, OpenGL and OpenCL are queried directly through their shared libraries using
+`ctypes`; the collector does not invoke `vulkaninfo`, `glxinfo` or `clinfo`.
+VA-API and FFmpeg capability inventories continue to use `vainfo` and `ffmpeg`.
 
 | Metric ID | Unit | Contents |
 |---|---|---|
-| `graphics.gpu.available` | bool | Whether the NVIDIA GPU identity query succeeded |
-| `graphics.gpu.name` | text | NVIDIA GPU model name |
-| `graphics.gpu.uuid` | text | GPU UUID |
-| `graphics.gpu.pci` | json | PCI address, vendor/device/subsystem IDs, kernel driver, NUMA node |
-| `graphics.gpu.driver_version` | text | NVIDIA driver version |
-| `graphics.gpu.vbios_version` | text | GPU VBIOS version |
-| `graphics.gpu.vram_total_mib` | MiB | Total VRAM from the identity query |
-| `graphics.gpu.pcie_link` | json | Current and maximum PCIe generation/width |
-| `graphics.opencl` | json | OpenCL availability and `clinfo` platform/device report |
-| `graphics.opengl` | json | OpenGL vendor, renderer, version, and GLSL version |
-| `graphics.vulkan` | json | Vulkan instance version and physical-device summaries |
+| `graphics.vulkan` | json | Vulkan loader version and enumerated physical-device names, IDs and API versions |
+| `graphics.opengl` | json | OpenGL version, vendor, renderer and EGL device identity from a headless context |
+| `graphics.opencl` | json | OpenCL platform and device names, vendors, versions, types and global memory |
+| `graphics.collection_timings_ms` | json | Per-subsystem and total execution durations for the graphics inventory |
 | `graphics.video.vaapi` | json | VA-API driver and supported profile/entrypoint pairs |
-| `graphics.video.ffmpeg` | json | FFmpeg encoders and decoders available in the installed build |
+| `graphics.video.ffmpeg` | json | FFmpeg encoders and decoders compiled into the installed build (not runtime-tested) |
 
-OpenCL, OpenGL, Vulkan, VA-API, and FFmpeg are probed independently.
-Missing utilities or unavailable APIs are represented in their own
-structured metric; they do not prevent the other graphics probes from
-being collected. FFmpeg's encoder list indicates what the installed
-FFmpeg build exposes (for example, NVENC encoders when built with that
-support); it is not a hardware certification test. VA-API profiles
-represent the active VA driver path and should not be interpreted as the
-complete NVENC/NVDEC capability list.
+The Vulkan inventory distinguishes the loader's supported instance version
+from each enumerated physical device's API version. OpenCL reports platform
+and device properties. OpenGL is queried through a headless EGL device context;
+when the DRM device path can be mapped to PCI sysfs, the collector matches it
+to the primary NVIDIA GPU. FFmpeg's encoder/decoder list describes the installed
+build and is not proof that a particular codec will initialize or use hardware
+acceleration. VA-API describes the active VA driver path and is not a complete
+NVENC/NVDEC capability list.
 
 ### Network
 
@@ -969,6 +1026,18 @@ Linux uses otherwise-free memory for reclaimable caches.
 | `storage.endurance_remaining_pct` | % | `max(0, 100 - percentage_used)` | Derived from NVMe SMART health log | `nvme_health` / 600 s |
 | `storage.total_reads_tb` | TB | Lifetime host data units read, converted to decimal TB | `data_units_read` from NVMe SMART health log | `nvme_health` / 600 s |
 | `storage.total_writes_tb` | TB | Lifetime host data units written, converted to decimal TB | `data_units_written` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.available_spare_pct` | % | Available spare capacity relative to the device threshold | `avail_spare` / `available_spare` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.spare_threshold_pct` | % | Available-spare threshold below which the device may report a critical warning | `spare_thresh` / `available_spare_threshold` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.critical_warning` | bitfield | NVMe SMART critical-warning bitfield | `critical_warning` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.power_cycles` | count | Number of power cycles | `power_cycles` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.power_on_hours` | hours | Cumulative power-on hours | `power_on_hours` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.unsafe_shutdowns` | count | Number of unsafe shutdowns | `unsafe_shutdowns` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.media_errors` | count | Number of media/data-integrity errors | `media_errors` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.error_log_entries` | count | Number of entries in the NVMe error information log | `num_err_log_entries` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.controller_busy_minutes` | minutes | Controller busy time | `ctrl_busy_time` / `controller_busy_time` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.warning_temperature_time_min` | minutes | Time spent above the warning temperature threshold | `warning_temp_time` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.critical_temperature_time_min` | minutes | Time spent above the critical composite temperature threshold | `critical_comp_time` from NVMe SMART health log | `nvme_health` / 600 s |
+| `storage.controllers` | json | Full SMART health-log objects and per-controller collection errors | `nvme-cli` JSON output for each discovered controller | `nvme_health` / 600 s |
 
 
 NVMe read/write data units are converted using 512,000 bytes per data
@@ -997,7 +1066,7 @@ The cache is the public interface of System Telemetry:
 ```
 
 Consumers should read this file. They should not invoke `sensors`,
-`lactd`, or `nvme-cli` independently just to obtain values already
+NVML, or `nvme-cli` independently just to obtain values already
 exposed by the collector.
 
 ### Read one metric's value
@@ -1214,7 +1283,7 @@ The cache has three top-level keys:
 }
 ```
 
--   `schema_version`: cache format version; currently `1`.
+-   `schema_version`: cache format version; currently `2`.
 -   `collector`: metadata about the running collector.
 -   `metrics`: dictionary keyed by stable dotted metric identifiers.
 
@@ -1352,7 +1421,7 @@ The function should:
 
 ### 2. Register the function and outputs
 
-In `collectors/registry.py`, import the module and add the same fully
+In `helpers/registry.py`, import the module and add the same fully
 qualified function name to both mappings:
 
 ``` python
@@ -1402,7 +1471,7 @@ Compile the changed Python files:
 python3 -m py_compile \
     /usr/lib/system-telemetry/telemetry.py \
     /usr/lib/system-telemetry/collectors/example.py \
-    /usr/lib/system-telemetry/collectors/registry.py
+    /usr/lib/system-telemetry/helpers/registry.py
 ```
 
 Validate the configuration:
@@ -1547,15 +1616,37 @@ If no CPU sensors are configured, `cpu_dynamic` does not invoke `sensors -j`.
 
 ### GPU metrics are stale or null
 
-GPU dynamic telemetry is read from the LACT daemon. Check that LACT is installed, its daemon is active, and the socket exists:
+NVIDIA GPU telemetry requires the NVIDIA driver library and the `pynvml`
+Python module. Check that the service interpreter can import the binding and
+that NVML can initialize:
 
 ```sh
-systemctl status lactd
-ls -l /run/lactd.sock
-python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/lactd.sock"); s.sendall(b"{\"command\":\"list_devices\"}\n"); print(s.makefile().readline())'
+/usr/bin/python3 -c 'import pynvml; pynvml.nvmlInit(); print(pynvml.nvmlSystemGetDriverVersion()); pynvml.nvmlShutdown()'
+ldconfig -p | grep libnvidia-ml.so.1
 ```
 
-The LACT daemon must expose its local Unix socket at the configured `lact_socket` path (default `/run/lactd.sock`). If LACT does not expose a particular sensor or value for the GPU/driver combination, that metric remains null. Other telemetry jobs continue independently.
+Run the standalone diagnostic harness from the source checkout:
+
+```sh
+python3 tools/test_nvml.py --pretty
+```
+
+The harness reports per-query durations and raw NVML values alongside sysfs/hwmon readings. It also compares the available NVML memory-info API variants with a device-specific `nvidia-smi` query, including reserved memory fields where exposed. Use it to compare NVML temperatures, power, clocks, utilization, VRAM and fan readings against the available hardware sensor sources before changing metric mappings. It is installed under `/usr/lib/system-telemetry/tools/test_nvml.py` as well.
+
+Individual NVML metrics may remain null when the GPU or driver does not support
+the corresponding query. Check the per-metric NVML errors in the harness and
+compare available readings with sysfs/hwmon and the driver's diagnostic tools.
+For optional hotspot/VRAM temperature fallback, inspect the LACT dynamic API
+without calling `device_info`:
+
+```sh
+sudo python3 tools/test_lact.py --pci-bus-id 0000:01:00.0 --pretty
+```
+
+Use the exact keys from `device_stats_temperature_keys` in `global.gpu_sensors`.
+Check that `lactd` is running and that the service account can access
+`global.lact_socket`. If LACT is unavailable, only the configured fallback
+metrics remain null; the regular NVML metrics are independent of it.
 
 ### NVMe temperature is stale
 
@@ -1649,9 +1740,9 @@ removes the systemd unit, reloads systemd, and deletes:
 
 ## Version and compatibility
 
--   Collector version: `2.4.0`
--   Configuration version: `2`
--   Cache schema version: `1`
+-   Collector version: `2.5.0`
+-   Configuration version: `3`
+-   Cache schema version: `2`
 -   Job scheduling model: one configured job maps to one unique
     registered function, interval, and timeout.
 -   Execution model: bounded `ThreadPoolExecutor` with one future per

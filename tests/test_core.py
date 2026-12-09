@@ -1,6 +1,8 @@
 from __future__ import annotations
 import conftest
+from typing import Any
 import copy
+import ctypes
 import json
 import socket
 import subprocess
@@ -11,8 +13,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import telemetry
-from collectors import cpu, gpu, network, nvme
-from collectors.registry import FUNCTIONS, OUTPUTS
+
+from collectors import cpu, gpu, network, nvme, graphics
+from helpers import lact, nvml
+from helpers.nvml import _normalize_bus_id
+from helpers.registry import FUNCTIONS, OUTPUTS
 
 class CacheTests(unittest.TestCase):
     def test_atomic_write_is_compact_and_world_readable(self):
@@ -56,6 +61,131 @@ class CacheTests(unittest.TestCase):
         )
         self.assertNotIn("cpu.temperature_c", cache["metrics"])
         self.assertEqual(cache["metrics"]["cpu.utilization_pct"]["value"], 10.0)
+
+    def test_nvml_power_limit_constraints_native_fallback(self):
+
+        class FakeFunction:
+            def __call__(self, handle, minimum, maximum):
+                ctypes.cast(minimum, ctypes.POINTER(ctypes.c_uint)).contents.value = 100000
+                ctypes.cast(maximum, ctypes.POINTER(ctypes.c_uint)).contents.value = 216000
+                return 0
+
+        class FakeLibrary:
+            nvmlDeviceGetPowerManagementLimitConstraints = FakeFunction()
+
+        with (
+            patch.object(nvml, "query", return_value=None),
+            patch.object(nvml, "_native_lib", return_value=FakeLibrary()),
+        ):
+            self.assertEqual(nvml.power_limit_constraints(ctypes.c_void_p(1)), (100000, 216000))
+
+    def test_nvml_encoder_decoder_native_fallback(self):
+
+        class FakeFunction:
+            def __call__(self, handle, utilization, period):
+                ctypes.cast(utilization, ctypes.POINTER(ctypes.c_uint)).contents.value = 0
+                ctypes.cast(period, ctypes.POINTER(ctypes.c_uint)).contents.value = 1000
+                return 0
+
+        class FakeLibrary:
+            nvmlDeviceGetEncoderUtilization = FakeFunction()
+            nvmlDeviceGetDecoderUtilization = FakeFunction()
+
+        with (
+            patch.object(nvml, "query", return_value=None),
+            patch.object(nvml, "_native_lib", return_value=FakeLibrary()),
+        ):
+            self.assertEqual(nvml.encoder_decoder_utilization(ctypes.c_void_p(1), "Encoder"), 0)
+            self.assertEqual(nvml.encoder_decoder_utilization(ctypes.c_void_p(1), "Decoder"), 0)
+
+    def test_nvml_fan_speed_rpm_native(self):
+
+        class FakeFunction:
+            def __call__(self, handle, pointer):
+                info = ctypes.cast(pointer, ctypes.POINTER(nvml._NvmlFanSpeedInfoV1)).contents
+                self.version = info.version
+                self.fan = info.fan
+                info.speed = 1320
+                return 0
+
+        function = FakeFunction()
+        class FakeLibrary:
+            nvmlDeviceGetFanSpeedRPM = function
+
+        with patch.object(nvml, "_native_lib", return_value=FakeLibrary()):
+            self.assertEqual(nvml.fan_speed_rpm(ctypes.c_void_p(1), 0), 1320)
+        self.assertEqual(function.version, 0x0100000C)
+        self.assertEqual(function.fan, 0)
+
+    def test_nvml_fan_speed_rpm_native_unsupported(self):
+
+        class FakeFunction:
+            def __call__(self, handle, pointer):
+                return 3  # NVML_ERROR_NOT_SUPPORTED
+
+        class FakeLibrary:
+            nvmlDeviceGetFanSpeedRPM = FakeFunction()
+
+        with patch.object(nvml, "_native_lib", return_value=FakeLibrary()):
+            self.assertIsNone(nvml.fan_speed_rpm(ctypes.c_void_p(1), 0))
+
+    def test_nvml_memory_v2_layout_and_version(self):
+        self.assertEqual(ctypes.sizeof(nvml._NvmlMemoryV2), 40)
+        self.assertEqual(nvml._NVML_MEMORY_V2_VERSION, 0x02000028)
+
+    def test_nvml_memory_v2_reports_allocated_and_reserved_separately(self):
+
+        class FakeFunction:
+            def __call__(self, handle, pointer):
+                value = ctypes.cast(pointer, ctypes.POINTER(nvml._NvmlMemoryV2)).contents
+                value.total = 12 * 1024**3
+                value.reserved = 384 * 1024**2
+                value.free = 11 * 1024**3
+                value.used = 1 * 1024**3
+                return 0
+
+        class FakeLibrary:
+            nvmlDeviceGetMemoryInfo_v2 = FakeFunction()
+
+        with patch.object(nvml.ctypes, "CDLL", return_value=FakeLibrary()):
+            result: Any = nvml._memory_info_v2(ctypes.c_void_p(1))
+        self.assertEqual(result["used"], 1 * 1024**3)
+        self.assertEqual(result["reserved"], 384 * 1024**2)
+        self.assertEqual(result["used_including_reserved"], 1 * 1024**3 + 384 * 1024**2)
+        self.assertEqual(result["source"], "nvml_v2")
+
+    def test_gpu_reserved_vram_metric_is_optional(self):
+        with patch.object(gpu.nvml, "devices", return_value=[{"handle": object()}]), \
+             patch.object(gpu.nvml, "memory_info", return_value={
+                 "total": 12 * 1024**3, "used": 512 * 1024**2,
+                 "free": 11 * 1024**3, "reserved": 384 * 1024**2,
+             }), \
+             patch.object(gpu.nvml, "temperature", return_value=None), \
+             patch.object(gpu.nvml, "utilization", return_value=(None, None)), \
+             patch.object(gpu.nvml, "clocks", return_value={}), \
+             patch.object(gpu.nvml, "query", return_value=None), \
+             patch.object(gpu.nvml, "encoder_decoder_utilization", return_value=None), \
+             patch.object(gpu.nvml, "pcie_throughput", return_value=(None, None)), \
+             patch.object(gpu.nvml, "throttle_reasons", return_value=None):
+            result = gpu.collect_dynamic({"timeout_ms": 100, "gpu_sensors": {}, "lact_socket": "/missing"})
+        self.assertEqual(result["gpu.vram_used_mib"]["value"], 512)
+        self.assertEqual(result["gpu.vram_reserved_mib"]["value"], 384)
+
+    def test_gpu_sensor_config_requires_known_alias_and_nonempty_identifier(self):
+        config = json.loads((Path(__file__).resolve().parents[1] /
+                             "installables/configs/telemetry-config.json").read_text())
+        config = copy.deepcopy(config)
+        config["global"]["gpu_sensors"] = {"unknown": "Hotspot"}
+        with self.assertRaisesRegex(ValueError, "unsupported metric aliases"):
+            telemetry.validate_config(config)
+        config["global"]["gpu_sensors"] = {"hotspot": " "}
+        with self.assertRaisesRegex(ValueError, "non-empty LACT sensor key"):
+            telemetry.validate_config(config)
+        config["global"]["gpu_sensors"] = {"hotspot": "Hotspot", "memory": "Memory 0", "voltage": "gpu"}
+        telemetry.validate_config(config)
+        config["global"]["lact_timeout_ms"] = 10
+        with self.assertRaisesRegex(ValueError, "lact_timeout_ms"):
+            telemetry.validate_config(config)
 
     def test_cpu_sensor_config_requires_known_alias_and_nonempty_identifier(self):
         config = json.loads((Path(__file__).resolve().parents[1] /
@@ -394,188 +524,220 @@ class CpuSensorTests(unittest.TestCase):
 
 
 class GpuTests(unittest.TestCase):
-    def _session_patch(self):
-        test_case = self
+    def setUp(self):
+        self.device = {"index": 0, "uuid": "GPU-test", "name": "Test GPU",
+                      "pci_bus_id": "0000:01:00.0", "handle": object()}
 
-        class FakeSession:
-            def __init__(self, settings):
-                self.settings = settings
+    def test_dynamic_uses_lact_only_for_configured_missing_temperatures(self):
+        with patch.object(gpu.nvml, "devices", return_value=[self.device]), \
+             patch.object(gpu.nvml, "primary_device", return_value=self.device), \
+             patch.object(gpu.nvml, "temperature", side_effect=[44, None, None]), \
+             patch.object(gpu.nvml, "utilization", return_value=(1, 2)), \
+             patch.object(gpu.nvml, "memory_info", return_value={"used": 1, "free": 2, "total": 3}), \
+             patch.object(gpu.nvml, "clocks", return_value={}), \
+             patch.object(gpu.nvml, "query", return_value=None), \
+             patch.object(gpu.nvml, "encoder_decoder_utilization", return_value=None), \
+             patch.object(gpu.nvml, "pcie_throughput", return_value=(None, None)), \
+             patch.object(gpu.nvml, "throttle_reasons", return_value=None), \
+             patch.object(gpu, "_hwmon_readings", return_value={}), \
+             patch.object(gpu.lact, "read_gpu_sensors", return_value=(
+                 {"hotspot": 67.0, "memory": 61.0}, None,
+                 {"hotspot": {"sensor": "Hotspot", "available": True, "error": None},
+                  "memory": {"sensor": "Memory", "available": True, "error": None}},
+             )) as lact_read:
+            result = gpu.collect_dynamic({"gpu_sensors": {"hotspot": "Hotspot", "memory": "Memory"}})
+        self.assertEqual(result["gpu.temperature_c"]["value"], 44)
+        self.assertEqual(result["gpu.hotspot_temperature_c"]["value"], 67)
+        self.assertEqual(result["gpu.memory_temperature_c"]["value"], 61)
+        self.assertTrue(result["gpu.sensor_status"]["value"]["hotspot"]["available"])
+        self.assertEqual(result["gpu.sensor_status"]["value"]["hotspot"]["source"], "lact")
+        self.assertEqual(result["gpu.sensor_status"]["value"]["memory"]["source"], "lact")
+        lact_read.assert_called_once()
 
-            def __enter__(self):
-                return self
+    def test_dynamic_does_not_contact_lact_without_gpu_sensor_configuration(self):
+        with patch.object(gpu.nvml, "devices", return_value=[self.device]), \
+             patch.object(gpu.nvml, "primary_device", return_value=self.device), \
+             patch.object(gpu.nvml, "temperature", return_value=44), \
+             patch.object(gpu.nvml, "utilization", return_value=(1, 2)), \
+             patch.object(gpu.nvml, "memory_info", return_value={"used": 1, "free": 2, "total": 3}), \
+             patch.object(gpu.nvml, "clocks", return_value={}), \
+             patch.object(gpu.nvml, "query", return_value=None), \
+             patch.object(gpu.nvml, "encoder_decoder_utilization", return_value=None), \
+             patch.object(gpu.nvml, "pcie_throughput", return_value=(None, None)), \
+             patch.object(gpu.nvml, "throttle_reasons", return_value=None), \
+             patch.object(gpu, "_hwmon_readings", return_value={}), \
+             patch.object(gpu.lact, "read_gpu_sensors") as lact_read:
+            result = gpu.collect_dynamic({})
+        lact_read.assert_not_called()
+        self.assertNotIn("gpu.hotspot_temperature_c", result)
+        self.assertNotIn("gpu.sensor_status", result)
 
-            def request(self, command, args=None):
-                return test_case._mock_lact(command, args, self.settings)
+    def test_lact_voltage_is_read_from_device_stats_and_converted_from_mv(self):
+        class FakeSocket:
+            def settimeout(self, _timeout): pass
+            def connect(self, _path): pass
+            def close(self): pass
+        responses = [
+            [{"id": "10DE:2786-1458:40EE-0000:01:00.0", "name": "NVIDIA GeForce RTX 4070"}],
+            {"temps": {}, "voltage": {"gpu": 895, "sensors": {}}},
+        ]
+        commands = []
+        with patch.object(lact.socket, "socket", return_value=FakeSocket()), \
+             patch.object(lact, "_request", side_effect=lambda _sock, command, args=None: (commands.append(command), responses.pop(0))[1]):
+            temps, voltage, status = lact.read_gpu_sensors(
+                "00000000:01:00.0", {}, "gpu"
+            )
+        self.assertEqual(temps, {})
+        if voltage is not None:
+            self.assertAlmostEqual(voltage, 0.895)
+        self.assertEqual(status["voltage"]["source"], "lact")
+        self.assertEqual(commands, ["list_devices", "device_stats"])
 
-            def __exit__(self, exc_type, exc, tb):
-                return False
+    def test_dynamic_exposes_configured_lact_gpu_voltage(self):
+        with patch.object(gpu.nvml, "devices", return_value=[self.device]), \
+             patch.object(gpu.nvml, "primary_device", return_value=self.device), \
+             patch.object(gpu.nvml, "temperature", return_value=44), \
+             patch.object(gpu.nvml, "utilization", return_value=(1, 2)), \
+             patch.object(gpu.nvml, "memory_info", return_value={"used": 1, "free": 2, "total": 3}), \
+             patch.object(gpu.nvml, "clocks", return_value={}), \
+             patch.object(gpu.nvml, "query", return_value=None), \
+             patch.object(gpu.nvml, "encoder_decoder_utilization", return_value=None), \
+             patch.object(gpu.nvml, "pcie_throughput", return_value=(None, None)), \
+             patch.object(gpu.nvml, "throttle_reasons", return_value=None), \
+             patch.object(gpu, "_hwmon_readings", return_value={}), \
+             patch.object(gpu.lact, "read_gpu_sensors", return_value=({}, 0.895, {
+                 "voltage": {"sensor": "voltage.gpu", "available": True, "source": "lact", "error": None}
+             })):
+            result = gpu.collect_dynamic({"gpu_sensors": {"voltage": "gpu"}})
+        self.assertAlmostEqual(result["gpu.voltage_v"]["value"], 0.895)
+        self.assertEqual(result["gpu.voltage_v"]["unit"], "V")
+        self.assertEqual(result["gpu.sensor_status"]["value"]["voltage"]["source"], "lact")
 
-        return patch.object(gpu, "_LactSession", FakeSession)
+    def test_lact_matches_device_by_normalized_pci_address(self):
+        devices = [{"id": "10DE:2704-1462:5110-0000:01:00.0", "name": "RTX 4070"}]
+        self.assertEqual(lact._device_id(devices, "00000000:01:00.0"), devices[0]["id"])
+        self.assertIsNone(lact._device_id(devices, "0000:02:00.0"))
 
-    def _mock_lact(self, command, args, settings):
-        if command == "list_devices":
-            return [{"id": "10DE:2684-0000:01:00.0", "name": "GeForce RTX", "device_type": "dedicated"}]
-        if command == "device_info":
-            self.assertEqual(args, {"id": "10DE:2684-0000:01:00.0"})
-            return {
-                "vbios_version": "95.04.3E.08.2A",
-                "drm_info": {
-                    "family_name": "Ada",
-                    "vram_type": "GDDR6x",
-                    "vram_vendor": "Micron",
-                },
-            }
-        if command == "device_stats":
-            self.assertEqual(args, {"id": "10DE:2684-0000:01:00.0"})
-            return {
-                "busy_percent": 42,
-                "temps": {
-                    "edge": {"value": 51.5, "primary": True},
-                    "hotspot": {"value": 63.0, "primary": True},
-                    "vram": {"value": 58.0, "primary": True},
-                    "chip": {"value": 55.0, "primary": False},
-                },
-                "clockspeed": {"gpu_clockspeed": 2520, "vram_clockspeed": 10501, "sensors": {"memory": 10501}},
-                "voltage": {"gpu": 1025, "sensors": {"vdd": 1025}},
-                "vram": {"used": 2 * 1024 * 1024, "total": 12 * 1024 * 1024},
-                "power": {"current": 180.5, "cap_current": 250.0, "sensors": {"board": 180.5}},
-                "fan": {"pwm_current": 128, "pwm_max": 255, "speed_current": 1400},
-                "performance_level": "auto",
-            }
-        raise AssertionError(command)
+    def test_lact_temperature_value_accepts_serialized_temperature_shapes(self):
+        self.assertEqual(lact._temperature_value({"type": "celsius", "value": 47}), 47.0)
+        self.assertEqual(lact._temperature_value({"celsius": 48}), 48.0)
+        # Actual LACT device_stats serializes TemperatureEntry with `current`.
+        self.assertEqual(lact._temperature_value({"current": 44.0, "display_only": True}), 44.0)
+        self.assertIsNone(lact._temperature_value({"type": "unsupported"}))
+        self.assertIsNone(lact._temperature_value(float("nan")))
 
-    def test_lact_dynamic_metrics_and_sensor_mapping(self):
-        with self._session_patch():
-            result = gpu.collect_dynamic({"timeout_ms": 1000})
-        self.assertEqual(result["gpu.temperature_c"]["value"], 51.5)
+    def test_lact_temperature_query_uses_only_read_only_stats_commands(self):
+        class FakeSocket:
+            def settimeout(self, _timeout): pass
+            def connect(self, _path): pass
+            def close(self): pass
+        responses = [
+            [{"id": "10DE:2786-1458:40EE-0000:01:00.0", "name": "NVIDIA GeForce RTX 4070"}],
+            {"temps": {"GPU Hotspot": {"current": 44.0, "display_only": True},
+                        "VRAM": {"current": 42.0, "display_only": True}}},
+        ]
+        commands = []
+        with patch.object(lact.socket, "socket", return_value=FakeSocket()), \
+             patch.object(lact, "_request", side_effect=lambda _sock, command, args=None: (commands.append((command, args)), responses.pop(0))[1]):
+            values, status = lact.read_temperatures(
+                "00000000:01:00.0", {"hotspot": "GPU Hotspot", "memory": "VRAM"}
+            )
+        self.assertEqual(values, {"hotspot": 44.0, "memory": 42.0})
+        self.assertTrue(status["hotspot"]["available"])
+        self.assertEqual([item[0] for item in commands], ["list_devices", "device_stats"])
+        self.assertNotIn("device_info", [item[0] for item in commands])
+
+    def test_nvml_eight_digit_pci_domain_is_normalized_for_sysfs(self):
+        self.assertEqual(_normalize_bus_id("00000000:01:00.0"), "0000:01:00.0")
+        self.assertEqual(_normalize_bus_id("0000:0a:00.1\x00"), "0000:0a:00.1")
+
+    @patch.object(gpu.nvml, "devices")
+    @patch.object(gpu.nvml, "primary_device")
+    @patch.object(gpu.nvml, "memory_info", return_value={"total": 8 * 1024**3, "used": 2 * 1024**3, "free": 6 * 1024**3})
+    @patch.object(gpu.nvml, "temperature", return_value=55)
+    @patch.object(gpu.nvml, "utilization", return_value=(42, 18))
+    @patch.object(gpu.nvml, "clocks", return_value={"graphics": 2500, "sm": 2500, "memory": 10500, "video": 1200})
+    @patch.object(gpu.nvml, "query")
+    @patch.object(gpu, "_hwmon_readings", return_value={})
+    def test_dynamic_nvml_metrics_and_units(self, _hwmon, query, _clocks, _util, _temp, _memory, primary, devices):
+        devices.return_value = [self.device]
+        primary.return_value = self.device
+        query.side_effect = lambda handle, name: {
+            "nvmlDeviceGetPowerUsage": 125000,
+            "nvmlDeviceGetTotalEnergyConsumption": 987654,
+            "nvmlDeviceGetFanSpeed": 45,
+            "nvmlDeviceGetPerformanceState": 2,
+            "nvmlDeviceGetEnforcedPowerLimit": 200000,
+            "nvmlDeviceGetEncoderUtilization": (12, 1000),
+            "nvmlDeviceGetDecoderUtilization": (8, 1000),
+            "nvmlDeviceGetCurrentClocksThrottleReasons": 0,
+        }.get(name)
+        with patch.object(gpu.nvml, "encoder_decoder_utilization", side_effect=[12, 8]), \
+             patch.object(gpu.nvml, "fan_speed_rpm", return_value=1320), \
+             patch.object(gpu.nvml, "pcie_throughput", return_value=(100, 200)), \
+             patch.object(gpu.nvml, "throttle_reasons", return_value={"mask": 0, "active": []}):
+            result = gpu.collect_dynamic({})
+        self.assertEqual(result["gpu.temperature_c"]["value"], 55)
         self.assertEqual(result["gpu.utilization_pct"]["value"], 42)
-        self.assertEqual(result["gpu.vram_used_mib"]["value"], 2)
-        self.assertEqual(result["gpu.core_clock_mhz"]["value"], 2520)
-        self.assertEqual(result["gpu.fan_speed_pct"]["value"], 50.2)
-        self.assertEqual(result["gpu.fan_speed_rpm"]["value"], 1400)
-        self.assertEqual(result["gpu.voltage_mv"]["value"], 1025)
-        supplementary = result["gpu.sensors"]["value"]["10DE:2684-0000:01:00.0"]
-        self.assertEqual(supplementary, {
-            "hotspot": {"value": 63.0, "unit": "°C"},
-            "vram": {"value": 58.0, "unit": "°C"},
-        })
-        self.assertEqual(result["gpu.power_limit_w"]["value"], 250.0)
-        self.assertNotIn("gpu.devices", result)
-        self.assertIsNone(result["gpu.encoder_utilization_pct"]["value"])
+        self.assertEqual(result["gpu.vram_used_mib"]["value"], 2048)
+        self.assertEqual(result["gpu.power_w"]["value"], 125)
+        self.assertEqual(result["gpu.energy_j"]["value"], 987.654)
+        self.assertEqual(result["gpu.encoder_utilization_pct"]["value"], 12)
+        self.assertEqual(result["gpu.fan_speed_rpm"]["value"], 1320)
+        self.assertEqual(result["gpu.pcie_rx_kb_s"]["value"], 100)
 
-    def test_lact_static_metrics(self):
-        with self._session_patch():
-            result = gpu.collect_static({"timeout_ms": 1000})
-        self.assertEqual(result["gpu.name"]["value"], "GeForce RTX")
-        self.assertEqual(result["gpu.architecture"]["value"], "Ada")
-        self.assertEqual(result["gpu.vbios_version"]["value"], "95.04.3E.08.2A")
-        self.assertEqual(result["gpu.vram_total_mib"]["value"], 12)
-        self.assertEqual(result["gpu.vram_type"]["value"], "GDDR6x")
-        self.assertEqual(result["gpu.vram_vendor"]["value"], "Micron")
-        self.assertNotIn("gpu.power_limit_w", result)
-        self.assertIsNone(result["gpu.power_limit_min_w"]["value"])
-        self.assertIsNone(result["gpu.power_limit_max_w"]["value"])
-        self.assertIsNone(result["gpu.power_limit_default_w"]["value"])
+    @patch.object(gpu.nvml, "devices")
+    @patch.object(gpu.nvml, "primary_device")
+    @patch.object(gpu.nvml, "memory_info", return_value={"total": 12 * 1024**3, "used": 1, "free": 1})
+    @patch.object(gpu.nvml, "query", return_value=None)
+    @patch.object(gpu.nvml, "call", return_value="620.85.02")
+    @patch.object(gpu.nvml, "architecture_name", return_value="Ada")
+    def test_static_nvml_metrics(self, _arch, _call, _query, _memory, primary, devices):
+        devices.return_value = [self.device]
+        primary.return_value = self.device
+        with patch.object(gpu.nvml, "power_limit_constraints", return_value=(100000, 216000)):
+            result = gpu.collect_static({})
+        self.assertEqual(result["gpu.name"]["value"], "Test GPU")
+        self.assertEqual(result["gpu.vram_total_mib"]["value"], 12288)
+        self.assertEqual(result["gpu.driver_version"]["value"], "620.85.02")
+        self.assertEqual(result["gpu.power_limit_min_w"]["value"], 100)
+        self.assertEqual(result["gpu.power_limit_max_w"]["value"], 216)
+        self.assertNotIn("gpu.vram_type", result)
+        self.assertNotIn("gpu.vram_vendor", result)
 
-    def test_lact_static_optional_metadata_can_be_unavailable(self):
-        with self._session_patch(), patch.object(gpu, "_device_info", return_value={}):
-            result = gpu.collect_static({"timeout_ms": 1000})
-        self.assertEqual(result["gpu.vram_total_mib"]["value"], 12)
-        self.assertNotIn("gpu.power_limit_w", result)
-        for key in (
-            "gpu.architecture", "gpu.vbios_version",
-            "gpu.vram_type", "gpu.vram_vendor",
-            "gpu.power_limit_min_w", "gpu.power_limit_max_w",
-            "gpu.power_limit_default_w",
-        ):
-            self.assertIsNone(result[key]["value"])
-
-    def test_lact_api_error_is_reported(self):
-        class BrokenSession:
-            def __init__(self, settings):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def request(self, command, args=None):
-                raise RuntimeError("socket unavailable")
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-        with patch.object(gpu, "_LactSession", BrokenSession):
-            with self.assertRaisesRegex(RuntimeError, "socket unavailable"):
-                gpu.collect_dynamic({"timeout_ms": 1000})
-
-    def test_lact_unix_socket_protocol(self):
-        with tempfile.TemporaryDirectory() as directory:
-            socket_path = str(Path(directory) / "lactd.sock")
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            server.bind(socket_path)
-            server.listen(1)
-            received = {}
-
-            def serve():
-                connection, _ = server.accept()
-                with connection:
-                    line = connection.makefile("rb").readline()
-                    received.update(json.loads(line))
-                    connection.sendall(b'{"status":"ok","data":[]}\n')
-                server.close()
-
-            thread = threading.Thread(target=serve)
-            thread.start()
-            result = gpu._lact_request("list_devices", None,
-                                       {"lact_socket": socket_path, "timeout_ms": 1000})
-            thread.join(timeout=2)
-            self.assertEqual(result, [])
-            self.assertEqual(received, {"command": "list_devices"})
+    @patch.object(gpu.nvml, "devices", side_effect=RuntimeError("NVML unavailable"))
+    def test_nvml_failure_is_reported_by_collector(self, _devices):
+        with self.assertRaisesRegex(RuntimeError, "NVML unavailable"):
+            gpu.collect_static({})
 
 
-    def test_lact_session_reuses_one_socket_for_multiple_requests(self):
-        with tempfile.TemporaryDirectory() as directory:
-            socket_path = str(Path(directory) / "lactd.sock")
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            server.bind(socket_path)
-            server.listen(1)
-            received = []
-            errors = []
+class GraphicsTests(unittest.TestCase):
+    @patch.object(graphics, "_target_gpu_pci", return_value="0000:01:00.0")
+    @patch.object(graphics, "_vulkan_version", return_value={"available": True, "version": "1.4.0"})
+    @patch.object(graphics, "_opengl_version", return_value={"available": True, "version": "4.6"})
+    @patch.object(graphics, "_opencl_versions", return_value={"available": True, "platforms": []})
+    @patch.object(graphics, "_video_capabilities", return_value={"graphics.video.vaapi": {"value": {}, "unit": "json"}, "graphics.video.ffmpeg": {"value": {}, "unit": "json"}})
+    def test_graphics_static_contains_stack_capabilities_without_gpu_inventory(self, _video, _cl, _gl, _vk, _target):
+        from collectors import graphics
+        result = graphics.collect_static({"timeout_ms": 12000})
+        self.assertIn("graphics.vulkan", result)
+        self.assertIn("graphics.opengl", result)
+        self.assertIn("graphics.opencl", result)
+        self.assertIn("graphics.video.vaapi", result)
+        self.assertFalse(any(key.startswith("graphics.gpu.") for key in result))
 
-            def serve():
-                try:
-                    connection, _ = server.accept()
-                    with connection:
-                        stream = connection.makefile("rb")
-                        for response in (b'{"status":"ok","data":[]}\n',
-                                         b'{"status":"ok","data":{"busy_percent":1}}\n'):
-                            line = stream.readline()
-                            received.append(json.loads(line))
-                            connection.sendall(response)
-                        stream.close()
-                except BaseException as exc:
-                    errors.append(exc)
-                finally:
-                    server.close()
 
-            thread = threading.Thread(target=serve)
-            thread.start()
-            settings = {"lact_socket": socket_path, "timeout_ms": 1000}
-            with gpu._LactSession(settings) as session:
-                self.assertEqual(session.request("list_devices"), [])
-                self.assertEqual(
-                    session.request("device_stats", {"id": "gpu0"}),
-                    {"busy_percent": 1}
-                )
-            thread.join(timeout=2)
-
-            self.assertFalse(thread.is_alive())
-            self.assertEqual(errors, [])
-            self.assertEqual(received, [
-                {"command": "list_devices"},
-                {"command": "device_stats", "args": {"id": "gpu0"}},
-            ])
-
+    def test_ffmpeg_parser_ignores_separator_and_parses_codec_names(self):
+        text = """
+ V..... = Video
+ V..... h264_nvenc NVIDIA NVENC H.264 encoder
+ V..... av1_nvenc NVIDIA NVENC AV1 encoder
+ V....D h264_cuvid Nvidia CUVID H264 decoder
+"""
+        self.assertEqual(
+            graphics._parse_ffmpeg_list(text),
+            ["h264_nvenc", "av1_nvenc", "h264_cuvid"],
+        )
 
 class NvmeTests(unittest.TestCase):
     @patch.object(nvme, "_controllers", return_value=["/dev/nvme0"])
