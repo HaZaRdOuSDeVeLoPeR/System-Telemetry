@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,15 +17,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from helpers.registry import FUNCTIONS, OUTPUTS, OPTIONAL_OUTPUTS
+from helpers.registry import FUNCTIONS, INTERVAL_CLASSES, OUTPUTS, OPTIONAL_OUTPUTS
 
 VERSION = '2.5.0'
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 CACHE_SCHEMA_VERSION = 2
 DEFAULT_CONFIG = Path('/etc/system-telemetry/telemetry-config.json')
 STOP = False
-
-
 def stamp(epoch=None):
     d = datetime.fromtimestamp(epoch if epoch is not None else time.time(), tz=timezone.utc)
     return d.astimezone().isoformat(timespec='milliseconds')
@@ -32,6 +31,14 @@ def stamp(epoch=None):
 
 def path_expand(s):
     return Path(os.path.expandvars(os.path.expanduser(s)))
+
+
+def interval_delay_seconds(interval_ms):
+    """Convert an unbounded positive millisecond interval without integer overflow."""
+    try:
+        return interval_ms / 1000.0
+    except OverflowError:
+        return float('inf')
 
 
 def validate_config(c):
@@ -88,6 +95,34 @@ def validate_config(c):
     if type(lact_timeout) is not int or not 50 <= lact_timeout <= 5000:
         raise ValueError('global.lact_timeout_ms must be an integer from 50 to 5000')
 
+    if 'interval_limits' not in g:
+        raise ValueError('global.interval_limits is required in configuration version 4')
+    interval_limits = g['interval_limits']
+    if not isinstance(interval_limits, dict) or set(interval_limits) != {'static', 'dynamic'}:
+        raise ValueError("global.interval_limits must define exactly 'static' and 'dynamic'")
+    normalized_interval_limits = {}
+    for interval_class in ('static', 'dynamic'):
+        limits = interval_limits[interval_class]
+        if not isinstance(limits, dict) or set(limits) != {'min_ms', 'max_ms'}:
+            raise ValueError(
+                f'global.interval_limits.{interval_class} must contain exactly min_ms and max_ms'
+            )
+        minimum = limits['min_ms']
+        maximum = limits['max_ms']
+        if type(minimum) is not int or minimum < 1:
+            raise ValueError(
+                f'global.interval_limits.{interval_class}.min_ms must be a positive integer'
+            )
+        if maximum is not None and (type(maximum) is not int or maximum < 1):
+            raise ValueError(
+                f'global.interval_limits.{interval_class}.max_ms must be a positive integer or null'
+            )
+        if maximum is not None and maximum < minimum:
+            raise ValueError(
+                f'global.interval_limits.{interval_class}.max_ms must be greater than or equal to min_ms'
+            )
+        normalized_interval_limits[interval_class] = {'min_ms': minimum, 'max_ms': maximum}
+
     for key, default, lo, hi in [
         ('scheduler_resolution_ms', 100, 25, 5000),
         ('config_reload_interval_ms', 5000, 500, 3600000),
@@ -98,8 +133,14 @@ def validate_config(c):
         value = g.get(key, default)
         if type(value) is not int or not lo <= value <= hi:
             raise ValueError(f'global.{key} must be an integer from {lo} to {hi}')
-    if set(FUNCTIONS) != set(OUTPUTS):
-        raise ValueError('collector registry is inconsistent: FUNCTIONS and OUTPUTS must contain identical function names')
+    if not (set(FUNCTIONS) == set(OUTPUTS) == set(INTERVAL_CLASSES)) or any(
+        interval_class not in ('static', 'dynamic')
+        for interval_class in INTERVAL_CLASSES.values()
+    ):
+        raise ValueError(
+            'collector registry is inconsistent: FUNCTIONS, OUTPUTS, and '
+            'INTERVAL_CLASSES must contain identical function names and valid classes'
+        )
     used_functions = []
     for jid, job in jobs.items():
         if not isinstance(jid, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', jid):
@@ -114,8 +155,18 @@ def validate_config(c):
         used_functions.append(function_name)
         if not isinstance(job.get('enabled', True), bool):
             raise ValueError(f'jobs.{jid}.enabled must be boolean')
-        if type(job.get('interval_ms')) is not int or not 100 <= job['interval_ms'] <= 86400000:
-            raise ValueError(f'jobs.{jid}.interval_ms must be 100..86400000')
+        interval_ms = job.get('interval_ms')
+        if type(interval_ms) is not int or interval_ms < 1:
+            raise ValueError(f'jobs.{jid}.interval_ms must be a positive integer')
+        interval_class = INTERVAL_CLASSES[function_name]
+        limits = normalized_interval_limits[interval_class]
+        minimum, maximum = limits['min_ms'], limits['max_ms']
+        if interval_ms < minimum or (maximum is not None and interval_ms > maximum):
+            upper = 'unbounded' if maximum is None else str(maximum)
+            raise ValueError(
+                f'jobs.{jid}.interval_ms={interval_ms} is outside the configured '
+                f'{interval_class} interval limits ({minimum}..{upper} ms)'
+            )
         if type(job.get('timeout_ms')) is not int or not 50 <= job['timeout_ms'] <= 120000:
             raise ValueError(f'jobs.{jid}.timeout_ms must be 50..120000')
         outputs = OUTPUTS[function_name]
@@ -135,9 +186,60 @@ def load_config(p):
     return validate_config(json.loads(p.read_text())), p.stat().st_mtime_ns
 
 
+def _run_graphics_subprocess(settings, timeout_ms):
+    """Run graphics discovery in a disposable process to release driver state."""
+    payload = json.dumps(settings, ensure_ascii=False, allow_nan=False)
+    root = Path(__file__).resolve().parent
+    command = [sys.executable, '-m', 'helpers.graphics_worker']
+    process = subprocess.Popen(
+        command,
+        cwd=root,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+    def terminate_process_group():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+
+    try:
+        stdout, stderr = process.communicate(
+            input=payload,
+            timeout=max(0.05, timeout_ms / 1000),
+        )
+    except subprocess.TimeoutExpired as exc:
+        terminate_process_group()
+        raise TimeoutError(f'graphics discovery subprocess timed out after {timeout_ms} ms') from exc
+    except BaseException:
+        terminate_process_group()
+        raise
+
+    if process.returncode != 0:
+        detail = (stderr or stdout or f'exit status {process.returncode}').strip()
+        raise RuntimeError(f'graphics discovery subprocess failed: {detail[-4000:]}')
+    try:
+        result = json.loads(stdout)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError('graphics discovery subprocess returned invalid JSON') from exc
+    if not isinstance(result, dict):
+        raise TypeError('graphics discovery subprocess must return a metric dictionary')
+    return result
+
+
 def run_collector(function_name, settings):
-    """Invoke one registered collector in a ThreadPoolExecutor worker."""
-    result = FUNCTIONS[function_name](settings)
+    """Invoke a collector; isolate graphics discovery from the resident daemon."""
+    if function_name == 'graphics.collect_static':
+        timeout_ms = settings.get('_remaining_timeout_ms', settings['timeout_ms'])
+        child_settings = {key: value for key, value in settings.items() if key != '_remaining_timeout_ms'}
+        result = _run_graphics_subprocess(child_settings, timeout_ms)
+    else:
+        result = FUNCTIONS[function_name](settings)
     if not isinstance(result, dict):
         raise TypeError('collector must return a metric dictionary')
     return result
@@ -147,10 +249,13 @@ def run_collector_timed(function_name, settings, submitted_mono):
     """Run a collector and measure queue wait separately from execution time."""
     worker_start_mono = time.monotonic()
     start_epoch = time.time()
+    queue_wait_ms = max(0.0, (worker_start_mono - submitted_mono) * 1000)
+    if function_name == 'graphics.collect_static':
+        settings = dict(settings)
+        settings['_remaining_timeout_ms'] = max(50, settings['timeout_ms'] - int(queue_wait_ms))
     result = run_collector(function_name, settings)
     end_epoch = time.time()
     execution_duration_ms = (time.monotonic() - worker_start_mono) * 1000
-    queue_wait_ms = max(0.0, (worker_start_mono - submitted_mono) * 1000)
     return result, start_epoch, end_epoch, queue_wait_ms, execution_duration_ms
 
 
@@ -283,14 +388,18 @@ def main():
         print(f'Configuration: {a.config}')
         print(f'Configured jobs: {len(config["jobs"])} | Registered functions: {len(FUNCTIONS)}')
         print()
-        print(f'{"JOB ID":<24} {"FUNCTION":<36} {"STATE":<9} {"INTERVAL":>10} {"TIMEOUT":>9}')
-        print('-' * 94)
+        print(f'{"JOB ID":<24} {"FUNCTION":<36} {"CLASS":<8} {"STATE":<9} {"INTERVAL":>10} {"TIMEOUT":>9}')
+        print('-' * 105)
         configured_functions = set()
         for jid, job in config['jobs'].items():
             fn = job['function']
             configured_functions.add(fn)
             state = 'enabled' if job.get('enabled', True) else 'disabled'
-            print(f'{jid:<24} {fn:<36} {state:<9} {job["interval_ms"]:>7} ms {job["timeout_ms"]:>6} ms')
+            interval_class = INTERVAL_CLASSES[fn]
+            print(
+                f'{jid:<24} {fn:<36} {interval_class:<8} {state:<9} '
+                f'{job["interval_ms"]:>7} ms {job["timeout_ms"]:>6} ms'
+            )
         unconfigured = sorted(set(FUNCTIONS) - configured_functions)
         print()
         print('Registered functions not configured:')
@@ -390,7 +499,7 @@ def main():
                         if future.done():
                             active.pop(jid, None)
                             if jid in config['jobs']:
-                                due[jid] = time.monotonic() + state['interval_ms'] / 1000
+                                due[jid] = time.monotonic() + interval_delay_seconds(state['interval_ms'])
                             else:
                                 due.pop(jid, None)
                         continue
@@ -419,7 +528,7 @@ def main():
                         dirty = True
                         active.pop(jid, None)
                         if jid in config['jobs']:
-                            due[jid] = time.monotonic() + state['interval_ms'] / 1000
+                            due[jid] = time.monotonic() + interval_delay_seconds(state['interval_ms'])
                         else:
                             due.pop(jid, None)
                         continue
@@ -434,7 +543,7 @@ def main():
                         if future.cancel():
                             active.pop(jid, None)
                             if jid in config['jobs']:
-                                due[jid] = time.monotonic() + state['interval_ms'] / 1000
+                                due[jid] = time.monotonic() + interval_delay_seconds(state['interval_ms'])
                             else:
                                 due.pop(jid, None)
 

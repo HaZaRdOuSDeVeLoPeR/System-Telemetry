@@ -31,6 +31,185 @@ class CacheTests(unittest.TestCase):
 
     def test_registry_is_consistent(self):
         self.assertEqual(set(FUNCTIONS), set(OUTPUTS))
+        self.assertEqual(set(FUNCTIONS), set(telemetry.INTERVAL_CLASSES))
+
+    def test_graphics_collector_runs_in_subprocess_and_parses_result(self):
+        class FakeProcess:
+            pid = 1234
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                self.input: Any = input
+                self.timeout = timeout
+                return ('{"graphics.vulkan":{"value":{},"unit":"json"}}', '')
+
+        process = FakeProcess()
+        with patch.object(telemetry.subprocess, 'Popen', return_value=process) as popen:
+            result = telemetry.run_collector('graphics.collect_static', {'timeout_ms': 12000, 'vaapi_device': '/dev/dri/renderD128'})
+
+        self.assertIn('graphics.vulkan', result)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][-2:], ['-m', 'helpers.graphics_worker'])
+        self.assertTrue(kwargs['start_new_session'])
+        self.assertEqual(json.loads(process.input)['vaapi_device'], '/dev/dri/renderD128')
+        self.assertEqual(process.timeout, 12.0)
+
+    def test_graphics_subprocess_timeout_kills_process_group(self):
+        class FakeProcess:
+            pid = 4321
+            returncode = -9
+
+            def __init__(self):
+                self.calls = 0
+
+            def communicate(self, input=None, timeout=0):
+                self.calls += 1
+                if self.calls == 1:
+                    raise subprocess.TimeoutExpired('graphics-worker', timeout)
+                return ('', '')
+
+        process = FakeProcess()
+        with patch.object(telemetry.subprocess, 'Popen', return_value=process), \
+             patch.object(telemetry.os, 'killpg') as killpg:
+            with self.assertRaisesRegex(TimeoutError, 'timed out after 100 ms'):
+                telemetry.run_collector('graphics.collect_static', {'timeout_ms': 100})
+        killpg.assert_called_once_with(4321, telemetry.signal.SIGKILL)
+        self.assertEqual(process.calls, 2)
+
+    def test_graphics_subprocess_rejects_invalid_json(self):
+        class FakeProcess:
+            pid = 1234
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                return ('not-json', '')
+
+        with patch.object(telemetry.subprocess, 'Popen', return_value=FakeProcess()):
+            with self.assertRaisesRegex(RuntimeError, 'invalid JSON'):
+                telemetry.run_collector('graphics.collect_static', {'timeout_ms': 1000})
+
+    def test_interval_limits_default_to_static_and_dynamic_policy(self):
+        config_path = Path(__file__).resolve().parents[1] / "installables/configs/telemetry-config.json"
+        config = json.loads(config_path.read_text())
+        self.assertEqual(config["global"]["interval_limits"], {
+            "static": {"min_ms": 300000, "max_ms": None},
+            "dynamic": {"min_ms": 500, "max_ms": 60000},
+        })
+        schema = json.loads((config_path.parent / "telemetry-config.schema.json").read_text())
+        self.assertEqual(
+            schema["properties"]["global"]["properties"]["interval_limits"]["default"],
+            config["global"]["interval_limits"],
+        )
+        telemetry.validate_config(config)
+
+    def test_interval_limits_enforce_registered_job_class_boundaries(self):
+        config_path = Path(__file__).resolve().parents[1] / "installables/configs/telemetry-config.json"
+        base = json.loads(config_path.read_text())
+
+        for job_id, interval, expected_error in (
+            ("cpu_static", 299999, "static interval limits"),
+            ("cpu_dynamic", 499, "dynamic interval limits"),
+            ("cpu_dynamic", 60001, "dynamic interval limits"),
+        ):
+            config = copy.deepcopy(base)
+            config["jobs"][job_id]["interval_ms"] = interval
+            with self.subTest(job=job_id, interval=interval):
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    telemetry.validate_config(config)
+
+        for job_id, interval in (
+            ("cpu_static", 300000),
+            ("cpu_dynamic", 500),
+            ("cpu_dynamic", 60000),
+        ):
+            config = copy.deepcopy(base)
+            config["jobs"][job_id]["interval_ms"] = interval
+            with self.subTest(job=job_id, interval=interval):
+                telemetry.validate_config(config)
+
+    def test_interval_limits_are_user_configurable_and_static_can_be_unbounded(self):
+        config_path = Path(__file__).resolve().parents[1] / "installables/configs/telemetry-config.json"
+        config = json.loads(config_path.read_text())
+        config["global"]["interval_limits"] = {
+            "static": {"min_ms": 1000, "max_ms": None},
+            "dynamic": {"min_ms": 100, "max_ms": 300000},
+        }
+        config["jobs"]["cpu_static"]["interval_ms"] = 10 ** 1000
+        config["jobs"]["cpu_dynamic"]["interval_ms"] = 100
+        telemetry.validate_config(config)
+
+    def test_unbounded_static_interval_does_not_overflow_scheduler_conversion(self):
+        self.assertEqual(telemetry.interval_delay_seconds(2_000_000_000), 2_000_000.0)
+        self.assertEqual(telemetry.interval_delay_seconds(10 ** 1000), float('inf'))
+
+    def test_interval_limits_reject_invalid_policy_definitions(self):
+        config_path = Path(__file__).resolve().parents[1] / "installables/configs/telemetry-config.json"
+        base = json.loads(config_path.read_text())
+        invalid_policies = (
+            {"static": {"min_ms": 0, "max_ms": None}, "dynamic": {"min_ms": 500, "max_ms": 60000}},
+            {"static": {"min_ms": 300000, "max_ms": 1000}, "dynamic": {"min_ms": 500, "max_ms": 60000}},
+            {"static": {"min_ms": True, "max_ms": None}, "dynamic": {"min_ms": 500, "max_ms": 60000}},
+            {"static": {"min_ms": 300000, "max_ms": None}},
+        )
+        for policy in invalid_policies:
+            config = copy.deepcopy(base)
+            config["global"]["interval_limits"] = policy
+            with self.subTest(policy=policy):
+                with self.assertRaises(ValueError):
+                    telemetry.validate_config(config)
+
+    def test_config_v4_requires_interval_limits(self):
+        config_path = Path(__file__).resolve().parents[1] / "installables/configs/telemetry-config.json"
+        config = json.loads(config_path.read_text())
+        config["global"].pop("interval_limits")
+        with self.assertRaisesRegex(ValueError, "interval_limits is required"):
+            telemetry.validate_config(config)
+
+    def test_graphics_worker_nonzero_exit_is_reported(self):
+        class FakeProcess:
+            pid = 1234
+            returncode = 2
+
+            def communicate(self, input=None, timeout=None):
+                return ('', 'simulated graphics worker failure')
+
+        with patch.object(telemetry.subprocess, 'Popen', return_value=FakeProcess()):
+            with self.assertRaisesRegex(RuntimeError, 'simulated graphics worker failure'):
+                telemetry.run_collector('graphics.collect_static', {'timeout_ms': 1000})
+
+    def test_graphics_subprocess_cleans_up_on_communication_error(self):
+        class FakeProcess:
+            pid = 9876
+            returncode = -9
+
+            def __init__(self):
+                self.calls = 0
+
+            def communicate(self, input=None, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("simulated pipe failure")
+                return ("", "")
+
+        process = FakeProcess()
+        with patch.object(telemetry.subprocess, 'Popen', return_value=process), \
+             patch.object(telemetry.os, 'killpg') as killpg:
+            with self.assertRaisesRegex(OSError, 'simulated pipe failure'):
+                telemetry.run_collector('graphics.collect_static', {'timeout_ms': 1000})
+        killpg.assert_called_once_with(9876, telemetry.signal.SIGKILL)
+        self.assertEqual(process.calls, 2)
+
+    def test_graphics_worker_rejects_non_object_json(self):
+        class FakeProcess:
+            pid = 1234
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                return ('[]', '')
+
+        with patch.object(telemetry.subprocess, 'Popen', return_value=FakeProcess()):
+            with self.assertRaisesRegex(TypeError, 'metric dictionary'):
+                telemetry.run_collector('graphics.collect_static', {'timeout_ms': 1000})
 
     def test_collector_timing_separates_queue_wait_and_execution(self):
         with patch.object(telemetry, "run_collector", return_value={"sample": 1}), \

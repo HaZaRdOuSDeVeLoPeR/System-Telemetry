@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "global": {
     "scheduler_resolution_ms": 1000,
     "config_reload_interval_ms": 60000,
@@ -17,7 +17,17 @@
     "cpu_sensors": {},
     "gpu_sensors": {},
     "lact_socket": "/run/lactd.sock",
-    "lact_timeout_ms": 250
+    "lact_timeout_ms": 250,
+    "interval_limits": {
+      "static": {
+        "min_ms": 300000,
+        "max_ms": null
+      },
+      "dynamic": {
+        "min_ms": 500,
+        "max_ms": 60000
+      }
+    }
   },
   "jobs": {
     "cpu_static": {
@@ -41,7 +51,7 @@
     "gpu_static": {
       "enabled": true,
       "function": "gpu.collect_static",
-      "interval_ms": 60000,
+      "interval_ms": 600000,
       "timeout_ms": 2500
     },
     "graphics_static": {
@@ -53,7 +63,7 @@
     "memory_static": {
       "enabled": true,
       "function": "memory.collect_static",
-      "interval_ms": 60000,
+      "interval_ms": 600000,
       "timeout_ms": 500
     },
     "memory_dynamic": {
@@ -77,7 +87,7 @@
     "network_inventory": {
       "enabled": true,
       "function": "network.collect_inventory",
-      "interval_ms": 300000,
+      "interval_ms": 600000,
       "timeout_ms": 4000
     },
     "network_counters": {
@@ -101,7 +111,7 @@
     "network_public_ip": {
       "enabled": true,
       "function": "network.collect_public_ip",
-      "interval_ms": 300000,
+      "interval_ms": 600000,
       "timeout_ms": 8000
     },
     "sensors_readings": {

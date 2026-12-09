@@ -25,6 +25,27 @@ FUNCTIONS = {
     'network.collect_public_ip': network.collect_public_ip,
 }
 
+
+# Scheduling policy class for each registered collector. This is explicit
+# metadata rather than inferred from job IDs or function names.
+INTERVAL_CLASSES = {
+    'cpu.collect_static': 'static',
+    'cpu.collect_dynamic': 'dynamic',
+    'gpu.collect_dynamic': 'dynamic',
+    'gpu.collect_static': 'static',
+    'graphics.collect_static': 'static',
+    'memory.collect_dynamic': 'dynamic',
+    'memory.collect_static': 'static',
+    'nvme.collect_temperature': 'dynamic',
+    'nvme.collect_health': 'static',
+    'network.collect_inventory': 'static',
+    'network.collect_counters': 'dynamic',
+    'network.collect_addressing': 'dynamic',
+    'network.collect_wifi': 'dynamic',
+    'network.collect_public_ip': 'static',
+    'sensors.collect_readings': 'dynamic',
+}
+
 OUTPUTS = {
     'cpu.collect_static': {
         'cpu.name': 'text', 'cpu.vendor': 'text', 'cpu.architecture': 'text',

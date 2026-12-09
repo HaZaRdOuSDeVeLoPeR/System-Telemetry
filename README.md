@@ -13,7 +13,8 @@ The collector centralizes collection: consumers read the cache instead of indepe
 - General sensor readings through `lm-sensors`
 - Static graphics API-version and video capability inventory
 - Network interface inventory, counters, addressing, Wi-Fi and optional public-IP information
-- Configurable collection intervals, timeouts, and jobs
+- Configurable collection intervals, timeouts, and jobs, with user-adjustable static/dynamic interval policies
+- Isolated graphics capability discovery in a short-lived subprocess to release graphics-driver memory after each scan
 - A compact, atomically replaced JSON cache
 
 ## Requirements
@@ -72,7 +73,7 @@ The cache is stored under `/run/system-telemetry/` and is world-readable by defa
 ## Project status
 
 - **Current release:** `2.5.0`
-- **Configuration format:** `3`
+- **Configuration format:** `4`
 - **Cache schema:** `2`
 
 System Telemetry is intended for Linux systems using systemd. Optional hardware interfaces and utilities determine which metrics are available; their absence should not prevent unrelated collectors from running.

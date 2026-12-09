@@ -177,19 +177,27 @@ must keep external commands bounded using `settings["timeout_ms"]` (or
 a smaller operation-specific timeout) and must not perform unbounded
 blocking operations.
 
+`graphics_static` is the exception to the in-process execution model. The
+scheduler launches `helpers/graphics_worker.py` in a separate Python process;
+the worker imports the graphics collector, performs discovery, serializes its
+result, and exits. This releases its private allocations and graphics-driver
+mappings instead of retaining them in the long-lived daemon. The parent applies
+a bounded timeout, kills the worker's entire process group on expiry, rejects
+non-zero exits and malformed output, and reports failures through the normal
+job failure path. The main daemon retains only the returned metric data.
+
 On service shutdown, queued futures are cancelled and the executor
-waits for already-running collectors to finish. The supplied collectors
-use bounded subprocess timeouts, so shutdown normally completes after
-those operations return. This differs from the previous process-based
-implementation, which could terminate an individual worker process and
-its process group immediately.
+waits for already-running collectors to finish. The graphics subprocess is
+bounded by its own timeout and is cleaned up as a process group if it expires.
 
 ### Configuration reload
 
 The scheduler checks the configuration file periodically. Valid job
 changes are reloaded while the service is running. This includes adding
 or removing jobs and changing job-level settings such as function,
-interval, timeout, and enabled state.
+interval, timeout, and enabled state. Changes to `interval_limits` are also
+validated and applied during configuration reload; a policy change that makes
+an existing job interval invalid is rejected as a whole.
 
 The following global settings require a service restart if changed:
 
@@ -221,6 +229,7 @@ system-telemetry/
 │   └── sensors.py
 ├── helpers/
 │   ├── common.py
+│   ├── graphics_worker.py
 │   ├── lact.py
 │   ├── nvml.py
 │   └── registry.py
@@ -249,7 +258,8 @@ system-telemetry/
 | File | Purpose |
 |---|---|
 | `telemetry.py` | Configuration validation, scheduling, worker lifecycle, timeout handling, result validation, cache writing, and CLI entry point |
-| `helpers/registry.py` | Explicit function allow-list and expected metric/unit definitions |
+| `helpers/registry.py` | Explicit function allow-list, expected metric/unit definitions, and static/dynamic interval classes |
+| `helpers/graphics_worker.py` | One-shot subprocess entry point for isolated graphics capability discovery |
 | `helpers/common.py` | Shared subprocess and metric helpers |
 | `collectors/cpu.py` | static and dynamic CPU telemetry collectors |
 | `collectors/gpu.py` | NVIDIA GPU static/dynamic telemetry through direct NVML and sysfs/hwmon |
@@ -400,8 +410,8 @@ python3 /usr/lib/system-telemetry/telemetry.py --check-config
 python3 /usr/lib/system-telemetry/telemetry.py --list-jobs
 ```
 
-`--list-jobs` displays every configured job with its function, enabled
-state, interval, and timeout, followed by registered collector functions
+`--list-jobs` displays every configured job with its function, registered
+static/dynamic interval class, enabled state, interval, and timeout, followed by registered collector functions
 that are not currently configured. Both `--check-config` and
 `--list-jobs` accept `--config PATH` to inspect an alternate configuration.
 
@@ -429,12 +439,11 @@ sudo ./install.sh
 
 The installer places the application in `/usr/lib/system-telemetry`, the
 configuration and schemas in `/etc/system-telemetry`, and the system unit in
-`/etc/systemd/system`. It preserves an existing version-3 configuration.
-If the existing configuration is older or malformed, it creates a
-timestamped backup and installs the current default configuration; it refuses
-to overwrite a configuration with a newer, unsupported version. This is not
-a settings migration: review the backup and reapply any custom settings to the
-new format. For a clean version replacement, run the repository's
+`/etc/systemd/system`. Every installation replaces
+`/etc/system-telemetry/telemetry-config.json` with the configuration shipped
+in the repository. Preserve any custom settings separately before installing;
+the installer does not back up or migrate the existing configuration. For a
+clean version replacement, run the repository's
 `uninstall.sh`, then run the new release's `install.sh`. Uninstallation
 removes the configuration and runtime cache as well as the installed program,
 so back up any settings you want to keep and restore them after installation.
@@ -450,10 +459,9 @@ Install optional utilities for the telemetry you want to collect. In particular,
 
 ## Configuration
 
-The installer preserves an existing configuration when its format version is
-3. If an older or malformed configuration is found, it creates a timestamped
-backup before installing the current default. It refuses to overwrite a
-configuration with a version newer than the installer understands. The
+The installer replaces the runtime configuration with the shipped default
+on every installation. It does not inspect, back up, or migrate an existing
+configuration. Save any custom settings separately before installing. The
 configuration schemas are refreshed on each installation.
 
 
@@ -465,8 +473,8 @@ The runtime configuration is:
 
 It has three top-level keys:
 
--   `version`: configuration format version; currently `3`.
--   `global`: scheduler and collector-wide settings.
+-   `version`: configuration format version; currently `4`.
+-   `global`: scheduler, collector-wide settings, and configurable interval policies.
 -   `jobs`: the configured job definitions.
 
 ### Global settings
@@ -482,6 +490,7 @@ the target machine:
 | `scheduler_resolution_ms` | `1000` | How often the scheduler wakes to check due jobs and worker results |
 | `config_reload_interval_ms` | `60000` | How often the configuration file is checked for changes |
 | `worker_count` | `4` | Maximum number of concurrent collection workers |
+| `interval_limits` | See below | User-configurable minimum and maximum intervals for static and dynamic jobs |
 | `cache_path` | `/run/system-telemetry/metrics.json` | Output JSON cache |
 | `lock_path` | `/run/system-telemetry/collector.lock` | Single-instance lock file |
 | `nvme_device` | `/dev/nvme0` | Fallback NVMe controller passed to `nvme-cli` |
@@ -508,6 +517,38 @@ The scheduler settings have these accepted ranges:
 | `cpu_utilization_sample_ms` | 25–1000 |
 | `cpu_power_sample_ms` | 25–1000 |
 
+#### Job interval policies
+
+`global.interval_limits` defines user-controlled interval bounds for the two
+registered job classes. The shipped defaults are:
+
+```json
+"interval_limits": {
+  "static":  {"min_ms": 300000, "max_ms": null},
+  "dynamic": {"min_ms": 500, "max_ms": 60000}
+}
+```
+
+All values are milliseconds. `max_ms: null` means there is no upper bound.
+Both classes must be present when overriding the policy; each requires a
+positive integer `min_ms` and either a positive integer `max_ms` greater than
+or equal to the minimum, or `null`. These are policy defaults, not immutable
+limits: adjust them to suit the machine and workload. For example, lowering
+the static minimum permits more frequent hardware inventory refreshes, while
+raising the dynamic maximum permits slower updates.
+
+Each registered collector function declares its `static` or `dynamic` class
+in `helpers/registry.py`. Every configured job's `interval_ms` is checked
+against the policy for its function. All metrics returned by a job share that
+job's interval. Configuration version 4 requires this policy section. The
+installer always installs the shipped v4 default configuration; restore any
+custom job and global settings from your own saved copy after installation.
+
+The default static policy changes the shipped `gpu_static` and
+`memory_static` intervals to 300 seconds. Users who want their previous
+60-second cadence can lower `global.interval_limits.static.min_ms` to 60000
+and set the corresponding job `interval_ms` values to `60000`.
+
 The `cpu_sensors` object accepts only the optional aliases
 `temperature`, `voltage`, and `power`. Temperature and voltage values are the
 exact full identifiers shown by `sensors.readings`, including chip, label,
@@ -517,9 +558,9 @@ object empty to avoid running `sensors -j` from `cpu_dynamic`. No sensor names
 are auto-detected or assumed.
 
 The configuration schema also constrains string-valued paths and
-hardware identifiers to non-empty strings. Configuration format version 3 is the current format. The installer backs up
-older configuration files and installs the v3 defaults; carry forward custom
-settings from the timestamped backup as needed.
+hardware identifiers to non-empty strings. Configuration format version 4 is the current format. The installer always
+replaces the runtime configuration with the shipped v4 defaults. Keep a
+separate copy of custom settings if you want to carry them forward.
 
 ### Job settings
 
@@ -538,7 +579,7 @@ Each job has this structure:
 |---|---|---|
 | `enabled` | No | Boolean; defaults to `true` |
 | `function` | Yes | Registered `module.function` name |
-| `interval_ms` | Yes | Refresh interval, 100–86400000 ms |
+| `interval_ms` | Yes | Positive refresh interval in milliseconds, constrained by the configured policy for the job's static/dynamic class |
 | `timeout_ms` | Yes | Maximum execution time, 50–120000 ms |
 
 Job IDs must match:
@@ -548,28 +589,29 @@ Job IDs must match:
 ```
 
 Function names must match the `module.function` form and must exist in
-both `FUNCTIONS` and `OUTPUTS` in `helpers/registry.py`. Each
-configured job must use a unique function.
+`FUNCTIONS`, `OUTPUTS`, and `INTERVAL_CLASSES` in `helpers/registry.py`.
+Each configured job must use a unique function. The registry's interval class
+is authoritative; it is not inferred from the configurable job ID.
 
 ### Current job schedule
 
-| Job ID | Function | Interval | Timeout |
-|---|---|---:|---:|
-| `cpu_static` | `cpu.collect_static` | 600 s | 5 s |
-| `cpu_dynamic` | `cpu.collect_dynamic` | 5 s | 2.5 s |
-| `gpu_dynamic` | `gpu.collect_dynamic` | 5 s | 2.5 s |
-| `gpu_static` | `gpu.collect_static` | 60 s | 2.5 s |
-| `memory_dynamic` | `memory.collect_dynamic` | 5 s | 0.5 s |
-| `memory_static` | `memory.collect_static` | 60 s | 0.5 s |
-| `nvme_temperature` | `nvme.collect_temperature` | 30 s | 1.5 s |
-| `nvme_health` | `nvme.collect_health` | 600 s | 6 s |
-| `graphics_static` | `graphics.collect_static` | 600 s | 12 s |
-| `network_inventory` | `network.collect_inventory` | 300 s | 4 s |
-| `network_counters` | `network.collect_counters` | 5 s | 2.5 s |
-| `network_addressing` | `network.collect_addressing` | 30 s | 3 s |
-| `network_wifi` | `network.collect_wifi` | 30 s | 3 s |
-| `network_public_ip` | `network.collect_public_ip` | 300 s | 8 s |
-| `sensors_readings` | `sensors.collect_readings` | 5 s | 2.5 s |
+| Job ID | Function | Class | Interval | Timeout |
+|---|---|---|---:|---:|
+| `cpu_static` | `cpu.collect_static` | Static | 600 s | 5 s |
+| `cpu_dynamic` | `cpu.collect_dynamic` | Dynamic | 5 s | 2.5 s |
+| `gpu_dynamic` | `gpu.collect_dynamic` | Dynamic | 5 s | 2.5 s |
+| `gpu_static` | `gpu.collect_static` | Static | 600 s | 2.5 s |
+| `memory_dynamic` | `memory.collect_dynamic` | Dynamic | 5 s | 0.5 s |
+| `memory_static` | `memory.collect_static` | Static | 600 s | 0.5 s |
+| `nvme_temperature` | `nvme.collect_temperature` | Dynamic | 30 s | 1.5 s |
+| `nvme_health` | `nvme.collect_health` | Static | 600 s | 6 s |
+| `graphics_static` | `graphics.collect_static` | Static | 600 s | 12 s |
+| `network_inventory` | `network.collect_inventory` | Static | 600 s | 4 s |
+| `network_counters` | `network.collect_counters` | Dynamic | 5 s | 2.5 s |
+| `network_addressing` | `network.collect_addressing` | Dynamic | 30 s | 3 s |
+| `network_wifi` | `network.collect_wifi` | Dynamic | 30 s | 3 s |
+| `network_public_ip` | `network.collect_public_ip` | Static | 600 s | 8 s |
+| `sensors_readings` | `sensors.collect_readings` | Dynamic | 5 s | 2.5 s |
 
 Intervals are configured per job, not per individual metric. All metrics
 returned by a function share that job's interval and timeout.
@@ -1741,13 +1783,16 @@ removes the systemd unit, reloads systemd, and deletes:
 ## Version and compatibility
 
 -   Collector version: `2.5.0`
--   Configuration version: `3`
+-   Configuration version: `4`
 -   Cache schema version: `2`
 -   Job scheduling model: one configured job maps to one unique
-    registered function, interval, and timeout.
+    registered function, interval class, interval, and timeout. Static and
+    dynamic interval policies are user-configurable under `global.interval_limits`.
 -   Execution model: bounded `ThreadPoolExecutor` with one future per
-    active job.
--   Timeout behavior: metrics are marked stale at the deadline; a
-    running thread cannot be force-killed and retains its slot until it
-    returns. Late results are discarded.
+    active job. `graphics_static` launches a one-shot Python subprocess so
+    graphics driver/compiler libraries are released when discovery finishes.
+-   Timeout behavior: metrics are marked stale at the deadline. Ordinary
+    in-process collectors cannot be force-killed and retain their slot until
+    they return; the graphics subprocess is terminated as a process group on
+    timeout. Late results are discarded.
 -   Cache ownership: the central scheduler is the sole writer.

@@ -1,16 +1,17 @@
-## v2.5.0
+# Changelogs
+
+## v2.5.0 - Released Wednesday 09 December 2026 01:13:16 PM IST
 
 - **GPU telemetry overhaul:** Replaced general LACT polling and `nvidia-smi` dependencies with direct NVML access, adding GPU temperatures, clocks, power, energy, memory, fan RPM, encoder/decoder utilization, PCIe throughput and throttle telemetry.
 - **Graphics telemetry consolidation:** Merged GPU identity, graphics API and video capabilities into `graphics_static`, using direct Vulkan, OpenGL, EGL and OpenCL library queries. Removed duplicate GPU inventory.
 - **Optional LACT integration:** Retained LACT only for configured GPU hotspot, VRAM temperature and core-voltage readings. Removed its systemd dependency.
 - **Improved GPU detection:** Added shared NVML lifecycle and device handling, native NVML fallbacks, PCI sysfs integration and improved memory accounting.
-- **Configuration v3:** Added configurable GPU sensor mappings, safer configuration upgrades and hardware-independent defaults.
-- **Installer and testing improvements:** Preserve existing configurations, improve upgrade safety and restrict default pytest discovery to automated tests.
+- **Configuration v4:** Retain configurable GPU sensor mappings and add user-configurable static/dynamic interval policies with explicit collector classification and validation.
+- **Graphics memory isolation:** Run `graphics_static` in a disposable subprocess so graphics-driver allocations are released after discovery; enforce process-group cleanup on timeout and validate worker output.
+- **Installer and testing improvements:** Install the shipped default configuration consistently and restrict default pytest discovery to automated tests.
 - **Documentation and cleanup:** Updated metric definitions, project documentation, installation files and diagnostic tools.
 
-# Changelog
-
-## 2.4.0 - Tuesday 08 December 2026 05:33:12 PM IST
+## 2.4.0 - Released Tuesday 08 December 2026 05:33:12 PM IST
 
 - Replace the separate CPU temperature, utilization, and cache-size jobs with `cpu_static` and `cpu_dynamic`.
 - Add generic CPU identity, topology, cache-capacity, frequency-limit, current-frequency, and utilization metrics.

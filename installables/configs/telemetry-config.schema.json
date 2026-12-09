@@ -8,13 +8,25 @@
     "global",
     "jobs"
   ],
+  "$defs": {
+    "intervalLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_ms", "max_ms"],
+      "properties": {
+        "min_ms": {"type": "integer", "minimum": 1},
+        "max_ms": {"type": ["integer", "null"], "minimum": 1}
+      }
+    }
+  },
   "properties": {
     "version": {
-      "const": 3
+      "const": 4
     },
     "global": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["interval_limits"],
       "properties": {
         "scheduler_resolution_ms": {
           "type": "integer",
@@ -30,6 +42,20 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 64
+        },
+        "interval_limits": {
+          "type": "object",
+          "description": "User-configurable per-class job interval policy. A null max_ms means no upper limit.",
+          "default": {
+            "static": {"min_ms": 300000, "max_ms": null},
+            "dynamic": {"min_ms": 500, "max_ms": 60000}
+          },
+          "additionalProperties": false,
+          "required": ["static", "dynamic"],
+          "properties": {
+            "static": {"$ref": "#/$defs/intervalLimit"},
+            "dynamic": {"$ref": "#/$defs/intervalLimit"}
+          }
         },
         "cache_path": {
           "type": "string",
@@ -208,8 +234,8 @@
           },
           "interval_ms": {
             "type": "integer",
-            "minimum": 100,
-            "maximum": 86400000
+            "minimum": 1,
+            "description": "Positive interval in milliseconds; validated against the configured interval_limits for the collector's registered class."
           },
           "timeout_ms": {
             "type": "integer",

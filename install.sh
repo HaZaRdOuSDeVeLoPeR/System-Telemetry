@@ -16,6 +16,7 @@ fi
 [ -f "$SCRIPT_DIR/telemetry.py" ] || { echo "Missing telemetry.py." >&2; exit 1; }
 [ -d "$SCRIPT_DIR/collectors" ] || { echo "Missing collectors directory." >&2; exit 1; }
 [ -d "$SCRIPT_DIR/helpers" ] || { echo "Missing helpers directory." >&2; exit 1; }
+[ -f "$SCRIPT_DIR/helpers/graphics_worker.py" ] || { echo "Missing graphics worker helper." >&2; exit 1; }
 [ -f "$SCRIPT_DIR/README.md" ] || { echo "Missing README.md." >&2; exit 1; }
 [ -f "$SCRIPT_DIR/DOCUMENTATION.md" ] || { echo "Missing DOCUMENTATION.md." >&2; exit 1; }
 
@@ -45,44 +46,10 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemctl is required." >&2; exi
 
 install -d -m 0755 "$INSTALL_DIR" "$CONFIG_DIR" "$(dirname "$UNIT_FILE")"
 
-# Preserve a valid configuration in the current format. Back up older or
-# malformed configurations before installing the current default. Refuse to
-# downgrade a configuration from a newer release.
+# Install the shipped runtime configuration on every installation.
 CONFIG_FILE="$CONFIG_DIR/telemetry-config.json"
-if [ -f "$CONFIG_FILE" ]; then
-    if existing_version=$(/usr/bin/python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as stream:
-    value = json.load(stream).get("version")
-if type(value) is not int:
-    raise SystemExit(2)
-print(value)
-' "$CONFIG_FILE" 2>/dev/null); then
-        case "$existing_version" in
-            3)
-                echo "Preserving existing version-3 configuration"
-                ;;
-            0|1|2)
-                backup="$CONFIG_FILE.backup.$(date +%Y%m%d%H%M%S)"
-                cp -p "$CONFIG_FILE" "$backup"
-                install -m 0644 "$SCRIPT_DIR/installables/configs/telemetry-config.json" "$CONFIG_FILE"
-                echo "Backed up older configuration to $backup"
-                ;;
-            *)
-                echo "Unsupported configuration version $existing_version; refusing to overwrite $CONFIG_FILE" >&2
-                exit 1
-                ;;
-        esac
-    else
-        backup="$CONFIG_FILE.backup.$(date +%Y%m%d%H%M%S)"
-        cp -p "$CONFIG_FILE" "$backup"
-        install -m 0644 "$SCRIPT_DIR/installables/configs/telemetry-config.json" "$CONFIG_FILE"
-        echo "Backed up malformed configuration to $backup"
-    fi
-else
-    install -m 0644 "$SCRIPT_DIR/installables/configs/telemetry-config.json" "$CONFIG_FILE"
-    echo "Installed default configuration"
-fi
+install -m 0644 "$SCRIPT_DIR/installables/configs/telemetry-config.json" "$CONFIG_FILE"
+echo "Installed default configuration"
 
 # Install configuration and cache schemas.
 install -m 0644 "$SCRIPT_DIR/installables/configs/telemetry-config.schema.json" \
