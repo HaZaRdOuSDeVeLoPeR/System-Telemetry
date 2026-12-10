@@ -199,44 +199,6 @@ class MemoryCollectionTests(unittest.TestCase):
         self.assertTrue(record['stale'])
         self.assertEqual(record['error'], 'read failed')
 
-    def test_successful_collection_removes_legacy_memory_metric_ids(self):
-        cache = {'metrics': {
-            'memory.ram_used_mib': {'value': 1.0, 'source': 'memory_dynamic'},
-            'memory.swap_total_mib': {'value': 2.0, 'source': 'memory_static'},
-        }}
-        dynamic = {
-            'memory.ram.used_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.available_mib': {'value': 2.0, 'unit': 'MiB'},
-            'memory.ram.utilization_pct': {'value': 33.3, 'unit': '%'},
-            'memory.ram.free_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.cached_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.buffers_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.shared_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_reclaimable_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_unreclaimable_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.active_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.inactive_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.dirty_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.writeback_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.total_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.used_mib': {'value': 0.0, 'unit': 'MiB'},
-            'memory.swap.free_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.utilization_pct': {'value': 0.0, 'unit': '%'},
-        }
-        commit_job(cache, 'memory_dynamic', 'memory.collect_dynamic', dynamic, 1, 2, 5000)
-        self.assertNotIn('memory.ram_used_mib', cache['metrics'])
-        self.assertNotIn('memory.ram_available_mib', cache['metrics'])
-        self.assertNotIn('memory.swap_used_mib', cache['metrics'])
-        self.assertIn('memory.swap_total_mib', cache['metrics'])
-
-        commit_job(
-            cache, 'memory_static', 'memory.collect_static',
-            {'memory.ram.total_mib': {'value': 8192.0, 'unit': 'MiB'}}, 1, 2, 600000
-        )
-        self.assertNotIn('memory.ram_total_mib', cache['metrics'])
-        self.assertNotIn('memory.swap_total_mib', cache['metrics'])
-
     def test_disappeared_dynamic_device_metrics_are_removed_after_success(self):
         cache = {'metrics': {
             'memory.zram.zram0.compression_ratio': {

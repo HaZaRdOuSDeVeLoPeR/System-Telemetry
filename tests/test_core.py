@@ -919,27 +919,121 @@ class GraphicsTests(unittest.TestCase):
         )
 
 class NvmeTests(unittest.TestCase):
-    @patch.object(nvme, "_controllers", return_value=["/dev/nvme0"])
-    @patch.object(nvme, "run_command", return_value=json.dumps({"temperature": 319}))
-    @patch.object(nvme.Path, "glob", return_value=[])
-    def test_nvme_temperature_falls_back_to_smart_log_kelvin(self, _glob, _run, _controllers):
-        result = nvme.collect_temperature({"nvme_sysfs_name": "nvme0", "timeout_ms": 1000})
-        self.assertEqual(result["storage.temperature_c"]["value"], 45.9)
+    def test_nvme_dynamic_temperature_falls_back_to_smart_log_kelvin(self):
+        settings = {"timeout_ms": 1000, "nvme_baseline_path": "/tmp/not-used"}
+        with (
+            patch.object(nvme, "_controllers", return_value=["/dev/nvme0"]),
+            patch.object(nvme, "_read_smart", return_value={
+                "temperature": 319, "data_units_read": 100, "data_units_written": 200
+            }),
+            patch.object(nvme, "_hwmon_temperature", return_value=None),
+            patch.object(nvme, "_since_boot", return_value=(0.0, 0.0)),
+        ):
+            result = nvme.collect_dynamic(settings)
+        self.assertEqual(result["disk.temperature_c"]["value"], 45.9)
+        self.assertEqual(result["disk.reads_since_boot_gib"]["unit"], "GiB")
+
+    def test_nvme_since_boot_baseline_and_delta_persist_across_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {
+                "timeout_ms": 1000,
+                "nvme_baseline_path": str(Path(directory) / "baseline.json"),
+            }
+            with patch.object(nvme, "_boot_id", return_value="boot-a"):
+                first = [{"device": "/dev/nvme0", "data": {
+                    "data_units_read": 100, "data_units_written": 200
+                }}]
+                self.assertEqual(nvme._since_boot(first, settings), (0.0, 0.0))
+                second = [{"device": "/dev/nvme0", "data": {
+                    "data_units_read": 110, "data_units_written": 230
+                }}]
+                reads, writes = nvme._since_boot(second, settings)
+                self.assertEqual(reads, round(10 * 512000 / 1024**3, 2))
+                self.assertEqual(writes, round(30 * 512000 / 1024**3, 2))
+                third = [{"device": "/dev/nvme0", "data": {
+                    "data_units_read": 120, "data_units_written": 250
+                }}]
+                reads, writes = nvme._since_boot(third, settings)
+                self.assertEqual(reads, round(20 * 512000 / 1024**3, 2))
+                self.assertEqual(writes, round(50 * 512000 / 1024**3, 2))
+
+    def test_nvme_since_boot_aggregates_multiple_controllers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {"nvme_baseline_path": str(Path(directory) / "baseline.json")}
+            first = [
+                {"device": "/dev/nvme0", "data": {"data_units_read": 10, "data_units_written": 20}},
+                {"device": "/dev/nvme1", "data": {"data_units_read": 30, "data_units_written": 40}},
+            ]
+            second = [
+                {"device": "/dev/nvme0", "data": {"data_units_read": 15, "data_units_written": 27}},
+                {"device": "/dev/nvme1", "data": {"data_units_read": 38, "data_units_written": 51}},
+            ]
+            with patch.object(nvme, "_boot_id", return_value="boot-a"):
+                self.assertEqual(nvme._since_boot(first, settings), (0.0, 0.0))
+                reads, writes = nvme._since_boot(second, settings)
+            self.assertEqual(reads, round(13 * 512000 / 1024**3, 2))
+            self.assertEqual(writes, round(18 * 512000 / 1024**3, 2))
+
+    def test_nvme_since_boot_resets_baseline_when_boot_id_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {"nvme_baseline_path": str(Path(directory) / "baseline.json")}
+            devices = [{"device": "/dev/nvme0", "data": {
+                "data_units_read": 500, "data_units_written": 700
+            }}]
+            with patch.object(nvme, "_boot_id", return_value="boot-a"):
+                self.assertEqual(nvme._since_boot(devices, settings), (0.0, 0.0))
+            devices[0]["data"]["data_units_read"] = 900
+            devices[0]["data"]["data_units_written"] = 1200
+            with patch.object(nvme, "_boot_id", return_value="boot-b"):
+                self.assertEqual(nvme._since_boot(devices, settings), (0.0, 0.0))
+
+    def test_nvme_since_boot_handles_counter_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {"nvme_baseline_path": str(Path(directory) / "baseline.json")}
+            with patch.object(nvme, "_boot_id", return_value="boot-a"):
+                first = [{"device": "/dev/nvme0", "data": {
+                    "data_units_read": 100, "data_units_written": 200
+                }}]
+                nvme._since_boot(first, settings)
+                reset = [{"device": "/dev/nvme0", "data": {
+                    "data_units_read": 5, "data_units_written": 10
+                }}]
+                self.assertEqual(nvme._since_boot(reset, settings), (0.0, 0.0))
+                after = [{"device": "/dev/nvme0", "data": {
+                    "data_units_read": 15, "data_units_written": 30
+                }}]
+                reads, writes = nvme._since_boot(after, settings)
+                self.assertEqual(reads, round(10 * 512000 / 1024**3, 2))
+                self.assertEqual(writes, round(20 * 512000 / 1024**3, 2))
+
+    def test_nvme_dynamic_fails_instead_of_reporting_partial_controller_totals(self):
+        settings = {"timeout_ms": 1000}
+        with (
+            patch.object(nvme, "_controllers", return_value=["/dev/nvme0", "/dev/nvme1"]),
+            patch.object(nvme, "_read_smart", side_effect=[
+                {"temperature": 319, "data_units_read": 10, "data_units_written": 20},
+                RuntimeError("controller unavailable"),
+            ]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unable to read all NVMe SMART logs"):
+                nvme.collect_dynamic(settings)
 
     @patch.object(nvme, "_controllers", return_value=["/dev/nvme0"])
-    @patch.object(nvme, "run_command", return_value=json.dumps({
+    @patch.object(nvme, "_read_smart", return_value={
         "critical_warning": 0, "temperature": 319, "avail_spare": 100,
         "spare_thresh": 5, "percent_used": 4, "data_units_read": 82480236,
         "data_units_written": 69618428, "power_cycles": 1821,
         "power_on_hours": 11900, "unsafe_shutdowns": 387,
         "media_errors": 0, "num_err_log_entries": 0, "ctrl_busy_time": 1801
-    }))
-    def test_nvme_json_mapping(self, _run, _controllers):
-        result = nvme.collect_health({"timeout_ms": 1000})
-        self.assertEqual(result["storage.endurance_used_pct"]["value"], 4)
-        self.assertEqual(result["storage.available_spare_pct"]["value"], 100)
-        self.assertEqual(result["storage.power_on_hours"]["value"], 11900)
-        self.assertEqual(result["storage.controllers"]["value"]["devices"][0]["device"], "/dev/nvme0")
+    })
+    def test_nvme_static_preserves_existing_smart_metrics(self, _read, _controllers):
+        result = nvme.collect_static({"timeout_ms": 1000})
+        self.assertEqual(result["disk.endurance_used_pct"]["value"], 4)
+        self.assertEqual(result["disk.available_spare_pct"]["value"], 100)
+        self.assertEqual(result["disk.power_on_hours"]["value"], 11900)
+        self.assertEqual(set(result), set(OUTPUTS["nvme.collect_static"]))
+        self.assertIn("disk.total_reads_tb", result)
+        self.assertIn("disk.warning_temperature_time_min", result)
 
 
 if __name__ == "__main__":

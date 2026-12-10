@@ -9,7 +9,7 @@ The collector centralizes collection: consumers read the cache instead of indepe
 - Static and dynamic CPU telemetry, including identity, cache topology, utilization, frequency, and explicitly configured temperature, voltage, and power sensors
 - NVIDIA GPU telemetry through direct NVML access (`pynvml`) with sysfs/hwmon supplementation and optional LACT temperature fallback
 - Detailed RAM and swap telemetry, optional RAM temperature, memory pressure (PSI), and per-device zram statistics
-- NVMe temperature and SMART health
+- NVMe temperature, SMART health, lifetime I/O and since-boot read/write totals
 - General sensor readings through `lm-sensors`
 - Static graphics API-version and video capability inventory
 - Network interface inventory, counters, addressing, Wi-Fi and optional public-IP information
@@ -72,7 +72,7 @@ The cache is stored under `/run/system-telemetry/` and is world-readable by defa
 
 ## Project status
 
-- **Current release:** `2.6.0`
+- **Current release:** `2.7.0`
 - **Configuration format:** `4`
 - **Cache schema:** `2`
 

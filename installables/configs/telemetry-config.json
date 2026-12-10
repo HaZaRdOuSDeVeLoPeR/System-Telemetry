@@ -73,15 +73,15 @@
       "interval_ms": 5000,
       "timeout_ms": 500
     },
-    "nvme_temperature": {
+    "nvme_dynamic": {
       "enabled": true,
-      "function": "nvme.collect_temperature",
+      "function": "nvme.collect_dynamic",
       "interval_ms": 30000,
-      "timeout_ms": 1500
+      "timeout_ms": 2500
     },
-    "nvme_health": {
+    "nvme_static": {
       "enabled": true,
-      "function": "nvme.collect_health",
+      "function": "nvme.collect_static",
       "interval_ms": 600000,
       "timeout_ms": 6000
     },

@@ -22,7 +22,7 @@ from helpers.registry import (
     DYNAMIC_OUTPUTS
 )
 
-VERSION = '2.6.0'
+VERSION = '2.7.0'
 CONFIG_VERSION = 4
 CACHE_SCHEMA_VERSION = 2
 DEFAULT_CONFIG = Path('/etc/system-telemetry/telemetry-config.json')

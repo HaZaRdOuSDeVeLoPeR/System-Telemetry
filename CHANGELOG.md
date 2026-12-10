@@ -1,5 +1,10 @@
 # Changelogs
 
+## v2.7.0 - Released 
+
+- Refactor NVMe collection into `nvme_dynamic` and `nvme_static`, matching the CPU, GPU, and memory job naming convention while preserving existing `disk.*` metric IDs.
+- Add read/write volume since boot using NVMe SMART data-unit counters and a boot-ID-scoped baseline persisted under `/var/lib/system-telemetry`.
+
 ## v2.6.0 - Released Wednesday 09 December 2026 10:28:29 PM IST
 
 - Expand memory telemetry with detailed RAM and swap accounting, utilization, Linux memory pressure (PSI), and per-device zram compression statistics.

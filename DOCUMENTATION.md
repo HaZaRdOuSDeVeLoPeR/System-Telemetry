@@ -1,6 +1,6 @@
 # System Telemetry
 
-**Version:** 2.6.0
+**Version:** 2.7.0
 **Platform:** Linux
 **Runtime:** Python 3.10+ (standard library; optional `nvidia-ml-py` for NVIDIA GPU telemetry)
 **Service manager:** systemd system service (machine-wide)
@@ -342,7 +342,7 @@ you want, or disable jobs that do not apply to your hardware.
 | --- | --- | --- |
 | `nvidia-ml-py` (`pynvml`) | Direct NVML access for NVIDIA identity and telemetry | NVIDIA GPU telemetry is desired |
 | `sensors` (`lm-sensors`) | CPU temperature and general numeric hardware sensor readings (`sensors -j`) | at least one `global.cpu_sensors` entry is configured or `sensors_readings` is enabled |
-| `nvme` (`nvme-cli`) | NVMe SMART/Health log in JSON, including endurance and lifetime counters; fallback NVMe temperature | NVMe health job is enabled, or sysfs temperature is unavailable |
+| `nvme` (`nvme-cli`) | NVMe SMART/Health log in JSON, including lifetime and since-boot I/O counters; fallback NVMe temperature | Either NVMe job is enabled |
 | `lspci` (`pciutils`) | PCI device names and identifiers for network adapter inventory | PCI names in network inventory are desired |
 | `ip` (`iproute2`) | Interface addresses and default IPv4/IPv6 routes | Network addressing details are desired |
 | `iw` (`iw`) | Wireless interface and Wi-Fi link information | Wi-Fi telemetry is desired |
@@ -385,8 +385,7 @@ The system service runs as root, so no `sudoers` entry is required. Install
 `nvme-cli` when NVMe health telemetry is desired. Controllers are discovered
 through `/sys/class/nvme`; `global.nvme_devices` can optionally provide an
 explicit list of controller device paths. Missing optional SMART fields are
-represented as `null`, not zero. Full per-controller output is available in
-`storage.controllers`.
+represented as `null`, not zero.
 
 ### First-run configuration
 
@@ -605,8 +604,8 @@ is authoritative; it is not inferred from the configurable job ID.
 | `gpu_static` | `gpu.collect_static` | Static | 600 s | 2.5 s |
 | `memory_dynamic` | `memory.collect_dynamic` | Dynamic | 5 s | 0.5 s |
 | `memory_static` | `memory.collect_static` | Static | 600 s | 0.5 s |
-| `nvme_temperature` | `nvme.collect_temperature` | Dynamic | 30 s | 1.5 s |
-| `nvme_health` | `nvme.collect_health` | Static | 600 s | 6 s |
+| `nvme_dynamic` | `nvme.collect_dynamic` | Dynamic | 30 s | 2.5 s |
+| `nvme_static` | `nvme.collect_static` | Static | 600 s | 6 s |
 | `graphics_static` | `graphics.collect_static` | Static | 600 s | 12 s |
 | `network_inventory` | `network.collect_inventory` | Static | 600 s | 4 s |
 | `network_counters` | `network.collect_counters` | Dynamic | 5 s | 2.5 s |
@@ -623,9 +622,9 @@ returned by a function share that job's interval and timeout.
 To stop scheduling a job, set its `enabled` value to `false`:
 
 ``` json
-"nvme_health": {
+"nvme_static": {
   "enabled": false,
-  "function": "nvme.collect_health",
+  "function": "nvme.collect_static",
   "interval_ms": 600000,
   "timeout_ms": 6000
 }
@@ -1133,23 +1132,28 @@ not collected by this job.
 
 | Metric ID | Unit | Description | Collection method | Job / interval |
 |---|---|---|---|---|
-| `storage.temperature_c` | °C | NVMe temperature | NVMe hwmon sysfs (`temp1_input`), with `nvme-cli` SMART-log fallback | `nvme_temperature` / 30 s |
-| `storage.endurance_used_pct` | % | NVMe percentage of rated endurance used (`percentage_used`) | `nvme-cli` NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.endurance_remaining_pct` | % | `max(0, 100 - percentage_used)` | Derived from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.total_reads_tb` | TB | Lifetime host data units read, converted to decimal TB | `data_units_read` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.total_writes_tb` | TB | Lifetime host data units written, converted to decimal TB | `data_units_written` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.available_spare_pct` | % | Available spare capacity relative to the device threshold | `avail_spare` / `available_spare` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.spare_threshold_pct` | % | Available-spare threshold below which the device may report a critical warning | `spare_thresh` / `available_spare_threshold` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.critical_warning` | bitfield | NVMe SMART critical-warning bitfield | `critical_warning` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.power_cycles` | count | Number of power cycles | `power_cycles` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.power_on_hours` | hours | Cumulative power-on hours | `power_on_hours` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.unsafe_shutdowns` | count | Number of unsafe shutdowns | `unsafe_shutdowns` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.media_errors` | count | Number of media/data-integrity errors | `media_errors` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.error_log_entries` | count | Number of entries in the NVMe error information log | `num_err_log_entries` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.controller_busy_minutes` | minutes | Controller busy time | `ctrl_busy_time` / `controller_busy_time` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.warning_temperature_time_min` | minutes | Time spent above the warning temperature threshold | `warning_temp_time` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.critical_temperature_time_min` | minutes | Time spent above the critical composite temperature threshold | `critical_comp_time` from NVMe SMART health log | `nvme_health` / 600 s |
-| `storage.controllers` | json | Full SMART health-log objects and per-controller collection errors | `nvme-cli` JSON output for each discovered controller | `nvme_health` / 600 s |
+
+| `disk.model` | — | NVMe controller model/part number | NVMe sysfs (`model`) | `nvme_static` / 600 s |
+| `disk.capacity` | GiB | Total active namespace storage capacity | Sum of NVMe namespace sysfs (`size` in 512-byte sectors) converted to GiB | `nvme_static` / 600 s |
+| `disk.temperature_c` | °C | NVMe composite temperature | NVMe hwmon sysfs (`temp1_input`) when available; otherwise the SMART composite temperature | `nvme_dynamic` / 30 s |
+| `disk.endurance_used_pct` | % | NVMe percentage of rated endurance used (`percentage_used`) | `nvme-cli` NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.endurance_remaining_pct` | % | `max(0, 100 - percentage_used)` | Derived from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.total_reads_tb` | TB | Lifetime host data units read, converted to decimal TB | `data_units_read` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.total_writes_tb` | TB | Lifetime host data units written, converted to decimal TB | `data_units_written` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.reads_since_boot_gib` | GiB | Host data read since the first successful sample this boot | Difference in `data_units_read` from a boot-ID-scoped baseline | `nvme_dynamic` / 30 s |
+| `disk.writes_since_boot_gib` | GiB | Host data written since the first successful sample this boot | Difference in `data_units_written` from a boot-ID-scoped baseline | `nvme_dynamic` / 30 s |
+| `disk.available_spare_pct` | % | Available spare capacity relative to the device threshold | `avail_spare` / `available_spare` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.spare_threshold_pct` | % | Available-spare threshold below which the device may report a critical warning | `spare_thresh` / `available_spare_threshold` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.critical_warning` | bitfield | NVMe SMART critical-warning bitfield | `critical_warning` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.power_cycles` | count | Number of power cycles | `power_cycles` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.power_on_hours` | hours | Cumulative power-on hours | `power_on_hours` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.unsafe_shutdowns` | count | Number of unsafe shutdowns | `unsafe_shutdowns` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.media_errors` | count | Number of media/data-integrity errors | `media_errors` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.error_log_entries` | count | Number of entries in the NVMe error information log | `num_err_log_entries` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.controller_busy_minutes` | minutes | Controller busy time | `ctrl_busy_time` / `controller_busy_time` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.warning_temperature_time_min` | minutes | Time spent above the warning temperature threshold | `warning_temp_time` from NVMe SMART health log | `nvme_static` / 600 s |
+| `disk.critical_temperature_time_min` | minutes | Time spent above the critical composite temperature threshold | `critical_comp_time` from NVMe SMART health log | `nvme_static` / 600 s |
+`nvme-cli` JSON output for each discovered controller | `nvme_static` / 600 s |
 
 
 NVMe read/write data units are converted using 512,000 bytes per data
@@ -1158,14 +1162,23 @@ unit and 1,000,000,000,000 bytes per TB. These are decimal TB, not TiB.
 Additional health metrics expose available spare, spare threshold, critical
 warning bitfield, power cycles, power-on hours, unsafe shutdowns, media errors,
 error-log entries, controller busy time, and warning/critical temperature time.
-The `storage.controllers` JSON metric preserves the complete JSON SMART log for
+The `disk.controllers` JSON metric preserves the complete JSON SMART log for
 each discovered controller, plus per-device collection errors. Device discovery
 uses `/sys/class/nvme`; configure `global.nvme_devices` to override it.
 
 
-The SMART health job runs every ten minutes because these lifetime
-counters and endurance information do not need to be queried as
-frequently as temperature.
+The `nvme_dynamic` job reads the SMART log every 30 seconds to update
+temperature and since-boot I/O totals in one controller query. The
+`nvme_static` job refreshes the remaining health and lifetime metrics every
+ten minutes.
+
+Since-boot I/O baselines are stored in
+`/var/lib/system-telemetry/nvme-baseline.json` and keyed by the kernel boot ID
+and controller device path. They survive service restarts and are reset on
+the next boot. A controller first discovered after boot starts counting from
+its first successful sample. The counters therefore measure activity since
+the first successful observation of each controller during the current boot,
+not necessarily from the exact instant the kernel started.
 
 ------------------------------------------------------------------------
 
@@ -1207,7 +1220,7 @@ jq -r '.metrics["memory.ram.available_mib"].value' \
     /run/system-telemetry/metrics.json
 
 # NVMe temperature
-jq -r '.metrics["storage.temperature_c"].value' \
+jq -r '.metrics["disk.temperature_c"].value' \
     /run/system-telemetry/metrics.json
 ```
 
@@ -1259,7 +1272,7 @@ jq '.metrics | with_entries(select(.key | startswith("memory.")))' \
     /run/system-telemetry/metrics.json
 
 # All storage metrics
-jq '.metrics | with_entries(select(.key | startswith("storage.")))' \
+jq '.metrics | with_entries(select(.key | startswith("disk.")))' \
     /run/system-telemetry/metrics.json
 ```
 
@@ -1289,7 +1302,7 @@ Example:
 
 ``` fish
 jq '
-  .metrics["storage.temperature_c"]
+  .metrics["disk.temperature_c"]
   | {
       value,
       unit,
@@ -1781,7 +1794,7 @@ nvme log smart /dev/nvme0 --output-format=json
 
 Check that `nvme-cli` is installed, the controller is visible under
 `/sys/class/nvme`, and the system service has access to its device node.
-Inspect `storage.controllers.value.errors` for per-device command failures.
+Inspect `disk.controllers.value.errors` for per-device command failures.
 
 ### A metric is missing
 
@@ -1852,7 +1865,7 @@ removes the systemd unit, reloads systemd, and deletes:
 
 ## Version and compatibility
 
--   Collector version: `2.6.0`
+-   Collector version: `2.7.0`
 -   Configuration version: `4`
 -   Cache schema version: `2`
 -   Job scheduling model: one configured job maps to one unique

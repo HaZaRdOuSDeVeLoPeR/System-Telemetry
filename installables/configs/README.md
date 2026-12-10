@@ -22,3 +22,9 @@ interval range for registered static and dynamic jobs. The shipped defaults
 are 300000 ms minimum with no maximum for static jobs, and 500–60000 ms for
 dynamic jobs. Set a class's `max_ms` to `null` for no upper bound. Configuration
 version 4 requires this setting.
+
+NVMe telemetry is split into `nvme_dynamic` (temperature and since-boot
+read/write totals, refreshed every 30 seconds) and `nvme_static` (SMART health
+and lifetime counters, refreshed every 10 minutes). The since-boot baseline
+is stored under `/var/lib/system-telemetry` and is keyed to the current kernel
+boot ID, so it survives service restarts and resets on reboot.
