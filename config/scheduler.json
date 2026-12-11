@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "scheduler": {
+    "max_workers": 4,
+    "max_pending_tasks": 32,
+    "max_subprocesses": 1,
+    "default_execution": "thread",
+    "execution_overrides": {},
+    "cache_directory": "/run/system-telemetry"
+  },
+  "diagnostics": {
+    "enabled": false
+  }
+}

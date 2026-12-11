@@ -1,16 +1,12 @@
-#!/bin/sh
-# Remove the system-wide System Telemetry service, configuration, and runtime cache.
-set -eu
-
-if [ "$(id -u)" -ne 0 ]; then
-    echo "Run the uninstaller as root: sudo $0" >&2
-    exit 1
-fi
-
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
 systemctl disable --now system-telemetry.service 2>/dev/null || true
 rm -f /etc/systemd/system/system-telemetry.service
-systemctl daemon-reload 2>/dev/null || true
-systemctl reset-failed system-telemetry.service 2>/dev/null || true
-
-rm -rf /usr/lib/system-telemetry /etc/system-telemetry /run/system-telemetry
-echo "System Telemetry service, program, configuration, and runtime cache removed."
+systemctl daemon-reload
+rm -rf /usr/lib/system-telemetry
+# Configuration and runtime cache are intentionally preserved.
+echo "System-Telemetry service removed."
+echo "Configuration and runtime cache preserved."
+echo
+echo "To remove configuration files, run 'sudo rm -rf /etc/system-telemetry'"

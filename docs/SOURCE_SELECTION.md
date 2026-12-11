@@ -1,0 +1,29 @@
+# Collection source decisions
+
+Source selection is an implementation-time research workflow, not a runtime fallback chain. For each metric, the implementation investigates device files first, then ioctl, native shared libraries, and CLI utilities. Exactly one source is selected for a metric and used at runtime.
+
+| Device | Metric group | Selected interface | Notes |
+|---|---|---|---|
+| CPU | Identity | `/proc/cpuinfo` | Vendor, model, family, stepping, and microcode. |
+| CPU | Topology and cache | CPU sysfs | Online CPU list, package/core topology, and cache index descriptors. |
+| CPU | Frequency | cpufreq sysfs | Per-policy current/minimum/maximum frequency, with per-CPU cpufreq sysfs layout support. |
+| CPU | Utilization | `/proc/stat` | Per-CPU and aggregate user/system/total percentages from consecutive samples, matching the configured metric field set. |
+| CPU | Temperature | hwmon sysfs | k10temp Tctl/Tccd1 labels. |
+| CPU | Voltage | hwmon sysfs | NCT6687 CPU Vcore and SoC voltage labels, scaled to volts. |
+| CPU | Energy and power | zenergy hwmon energy counters | Per-core and socket joules; average watts derived from consecutive energy samples and monotonic elapsed time. |
+| CPU | Sensor availability | hwmon sysfs | Presence of configured k10temp and nct6687 chips; zenergy availability is reported by the energy collection. |
+| Memory | RAM and swap | `/proc/meminfo` | Comprehensive memory fields normalized to bytes. |
+| Memory | VM statistics | `/proc/vmstat` | Page faults, major faults, paging, swap, reclaim, compaction and OOM counters. |
+| Memory | Pressure | `/proc/pressure/memory` | `some`/`full` averages and cumulative stall time. |
+| Memory | DIMM identity | SPD EEPROM sysfs | DDR5/LPDDR5 base-module decoding, capacity, ranks, bank groups, manufacturer/part number and CRC validity. No OC profile decoding. |
+| Memory | DIMM temperature | SPD device hwmon sysfs | Temperature associated with each discovered SPD device. |
+| Memory | DRAM rail voltage | hwmon sysfs | NCT6687 DRAM rail sensor, scaled to volts. |
+| Memory | DRAM bandwidth | AMD UMC `perf_event_open` | Read/write UMC counters, PMU format descriptors and multiplex scaling; aggregated across accessible channels. |
+| Memory | Memory-controller timings | read-only `ryzen_smu` SMN ioctl | Raphael UMC timing/register decoding; unsupported generations or unavailable registers are omitted. |
+| Memory | Controller clocks/rails | read-only ryzen_smu PM-table sysfs | Version- and size-checked PM table fields for supported Raphael layouts. |
+| Disk | Controller/namespace inventory | NVMe and block sysfs | Controller identity, namespace capacity, logical/physical block sizes and queue geometry. |
+| Disk | I/O counters and throughput | block sysfs `stat` | Read/write/merge/discard/flush counters, cumulative bytes, time counters, rates and utilization. |
+| Disk | Temperature | NVMe-associated hwmon sysfs | Associate hwmon devices with controllers using resolved sysfs ancestry. |
+| Disk | SMART health | NVMe admin ioctl, Get Log Page | Read-only SMART/Health Information log; no `nvme-cli` subprocess and no modifying command. |
+
+The original collection algorithms are implemented in one unified module per device. The original collector-owned scheduling loops are not retained; the central scheduler owns all deadlines and execution capacity.

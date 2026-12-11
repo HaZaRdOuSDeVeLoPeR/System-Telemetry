@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "device": "cpu",
+  "jobs": [
+    {
+      "name": "identity",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 1500,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "cpu_identity",
+          "source": "procfs",
+          "enabled": true,
+          "fields": [
+            "vendor_id",
+            "model_name",
+            "cpu_family",
+            "model",
+            "stepping",
+            "microcode"
+          ]
+        }
+      }
+    },
+    {
+      "name": "topology",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 1500,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "cpu_topology",
+          "source": "sysfs",
+          "enabled": true,
+          "fields": [
+            "online_cpus",
+            "physical_cores",
+            "logical_cpus",
+            "online_cpu_count"
+          ]
+        }
+      }
+    },
+    {
+      "name": "cache",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 1500,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "cpu_cache",
+          "source": "sysfs",
+          "enabled": true,
+          "fields": [
+            "l1_data_bytes",
+            "l1_instruction_bytes",
+            "l2_bytes",
+            "l3_bytes"
+          ]
+        }
+      }
+    },
+    {
+      "name": "frequency_limits",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 1500,
+      "priority": 70,
+      "settings": {
+        "metric": {
+          "name": "cpu_frequency_limits",
+          "source": "cpufreq",
+          "enabled": true,
+          "fields": [
+            "minimum_mhz",
+            "maximum_mhz"
+          ]
+        }
+      }
+    },
+    {
+      "name": "frequency",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 500,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "cpu_frequency",
+          "source": "cpufreq",
+          "enabled": true,
+          "fields": [
+            "current_mhz"
+          ]
+        }
+      }
+    },
+    {
+      "name": "usage",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "cpu_usage",
+          "source": "procfs",
+          "enabled": true,
+          "fields": [
+            "usage_user",
+            "usage_system",
+            "usage_total"
+          ]
+        }
+      }
+    },
+    {
+      "name": "temperature",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "cpu_temperature",
+          "source": "hwmon",
+          "enabled": true,
+          "sensors": [
+            {
+              "chip": "k10temp",
+              "label": "Tctl",
+              "field": "package_c",
+              "unit": "Cel"
+            },
+            {
+              "chip": "k10temp",
+              "label": "Tccd1",
+              "field": "ccd1_c",
+              "unit": "Cel"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "voltage",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 2000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "cpu_voltage",
+          "source": "hwmon",
+          "enabled": true,
+          "sensors": [
+            {
+              "chip": "nct6687",
+              "label": "CPU Vcore",
+              "field": "vcore_v",
+              "unit": "V",
+              "scale": 0.001
+            },
+            {
+              "chip": "nct6687",
+              "label": "CPU Soc",
+              "field": "soc_v",
+              "unit": "V",
+              "scale": 0.001
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sensor_status",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 10000,
+      "timeout_ms": 1500,
+      "priority": 50,
+      "settings": {
+        "metric": {
+          "name": "cpu_sensor_status",
+          "source": "availability",
+          "enabled": true,
+          "chips": [
+            "k10temp",
+            "nct6687"
+          ]
+        }
+      }
+    },
+    {
+      "name": "energy",
+      "collector": "cpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "cpu_energy",
+          "source": "hwmon",
+          "enabled": true,
+          "chip": "zenergy",
+          "sensors": [
+            {
+              "label": "Ecore000",
+              "field": "core0_j"
+            },
+            {
+              "label": "Ecore001",
+              "field": "core1_j"
+            },
+            {
+              "label": "Ecore002",
+              "field": "core2_j"
+            },
+            {
+              "label": "Ecore003",
+              "field": "core3_j"
+            },
+            {
+              "label": "Ecore004",
+              "field": "core4_j"
+            },
+            {
+              "label": "Ecore005",
+              "field": "core5_j"
+            },
+            {
+              "label": "Esocket0",
+              "field": "socket_j"
+            }
+          ],
+          "unit_scale": 1e-06,
+          "derive_power": true,
+          "source_status_chip": "zenergy"
+        }
+      }
+    }
+  ]
+}

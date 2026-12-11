@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "device": "memory",
+  "jobs": [
+    {
+      "name": "usage",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "memory_usage",
+          "source": "procfs",
+          "enabled": true,
+          "fields": {
+            "total_bytes": "MemTotal",
+            "free_bytes": "MemFree",
+            "available_bytes": "MemAvailable",
+            "buffers_bytes": "Buffers",
+            "cached_bytes": "Cached",
+            "active_bytes": "Active",
+            "inactive_bytes": "Inactive",
+            "dirty_bytes": "Dirty",
+            "writeback_bytes": "Writeback",
+            "slab_bytes": "Slab",
+            "reclaimable_bytes": "SReclaimable",
+            "anon_pages_bytes": "AnonPages",
+            "mapped_bytes": "Mapped",
+            "shmem_bytes": "Shmem",
+            "committed_as_bytes": "Committed_AS",
+            "commit_limit_bytes": "CommitLimit"
+          }
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "swap",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 2000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "memory_swap",
+          "source": "procfs",
+          "enabled": true,
+          "fields": {
+            "total_bytes": "SwapTotal",
+            "free_bytes": "SwapFree",
+            "cached_bytes": "SwapCached"
+          }
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "vmstat",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "memory_vmstat",
+          "source": "procfs",
+          "enabled": true,
+          "fields": [
+            "pgfault",
+            "pgmajfault",
+            "pgpgin",
+            "pgpgout",
+            "pswpin",
+            "pswpout",
+            "pgscan_kswapd",
+            "pgscan_direct",
+            "pgsteal_kswapd",
+            "pgsteal_direct",
+            "compact_stall",
+            "oom_kill"
+          ]
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "pressure",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "memory_pressure",
+          "source": "procfs",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "static",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 5000,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "memory_static",
+          "source": "spd5118",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "dimm_temperature",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 2000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "memory_dimm_temperature",
+          "source": "hwmon",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "voltage",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 2000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "memory_voltage",
+          "source": "hwmon",
+          "enabled": true,
+          "sensors": [
+            {
+              "chip": "nct6687",
+              "label": "DRAM",
+              "field": "motherboard_dram_rail_v",
+              "unit": "V",
+              "scale": 0.001
+            }
+          ]
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "bandwidth",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "memory_bandwidth",
+          "source": "perf_event",
+          "enabled": true,
+          "event": 10,
+          "transaction_bytes": 64
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "controller",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 5000,
+      "timeout_ms": 5000,
+      "priority": 50,
+      "settings": {
+        "metric": {
+          "name": "memory_controller",
+          "source": "ryzen_smu",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    }
+  ]
+}

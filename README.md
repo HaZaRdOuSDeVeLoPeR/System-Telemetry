@@ -1,79 +1,35 @@
-# System Telemetry
+# System-Telemetry
 
-**System Telemetry** is a lightweight, system-wide Linux telemetry collector. It gathers hardware and operating-system metrics in the background and publishes them as a single JSON cache for tools such as Fastfetch and other local consumers.
+A machine-focused, Linux system-wide hardware telemetry service. The scheduler owns all jobs and dispatches lightweight collectors through one bounded thread pool. Jobs marked `process` run in supervised subprocesses with a separately configured global concurrency limit.
 
-The collector centralizes collection: consumers read the cache instead of independently polling hardware interfaces or launching the same utilities.
+## Current implementation
 
-## Features
-
-- Static and dynamic CPU telemetry, including identity, cache topology, utilization, frequency, and explicitly configured temperature, voltage, and power sensors
-- NVIDIA GPU telemetry through direct NVML access (`pynvml`) with sysfs/hwmon supplementation and optional LACT temperature fallback
-- Detailed RAM and swap telemetry, optional RAM temperature, memory pressure (PSI), and per-device zram statistics
-- NVMe temperature, SMART health, lifetime I/O and since-boot read/write totals
-- General sensor readings through `lm-sensors`
-- Static graphics API-version and video capability inventory
-- Network interface inventory, counters, addressing, Wi-Fi and optional public-IP information
-- Configurable collection intervals, timeouts, and jobs, with user-adjustable static/dynamic interval policies
-- Isolated graphics capability discovery in a short-lived subprocess to release graphics-driver memory after each scan
-- A compact, atomically replaced JSON cache
-
-## Requirements
-
-| Requirement | Details |
-| --- | --- |
-| Operating system | Linux with `/proc` and `/sys` |
-| Python | 3.10 or newer; `nvidia-ml-py` is required for NVIDIA GPU telemetry |
-| Service manager | systemd |
-| Installation | Root privileges |
-| Optional utilities | Install only those needed for the metrics you want; see [Optional hardware and system utilities](DOCUMENTATION.md#optional-hardware-and-system-utilities) |
+CPU, memory, and NVMe-backed disk telemetry are implemented in one unified module per device. Their collection algorithms are migrated from the original System-Telemetry-Telegraf integrations. The central scheduler exclusively owns job timing, execution, subprocess supervision, and cache publication. GPU, network, graphics, and broader motherboard integrations remain planned.
 
 ## Quick start
 
-Clone or download the repository, review the configuration defaults, and install:
-
-```sh
+```bash
+python telemetry.py --check-config
+python telemetry.py --list-collectors
 sudo ./install.sh
 ```
 
-Check the service and validate the installed configuration:
+The service runs as root because some hardware interfaces require elevated access. It publishes world-readable JSON snapshots under `/run/system-telemetry/`:
 
-```sh
-systemctl status system-telemetry.service
-python3 /usr/lib/system-telemetry/telemetry.py --check-config
-python3 /usr/lib/system-telemetry/telemetry.py --list-jobs
+- `cpu-telemetry.json`
+- `memory-telemetry.json`
+- `disk-telemetry.json`
+
+Each cache is replaced atomically. Consumers see either the previous complete JSON document or the new complete document, never a partially written file.
+
+## Configuration
+
+`config/scheduler.json` controls global execution limits and cache location. Each file under `config/devices/` owns only that device's job enablement, interval, timeout, priority, execution override, and collector settings. Per-device worker pools are not supported. Optional scheduler diagnostics are configured globally with `"diagnostics": {"enabled": false}` in `config/scheduler.json`; when enabled, details are stored in `diagnostics.json`, separate from device telemetry.
+
+## Development
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
-The collector publishes its cache at:
-
-```text
-/run/system-telemetry/metrics.json
-```
-
-For example, read CPU utilization with `jq`:
-
-```sh
-jq -r '.metrics["cpu.utilization_pct"].value' \
-  /run/system-telemetry/metrics.json
-```
-
-## Configuration and usage
-
-The runtime configuration is `/etc/system-telemetry/telemetry-config.json`. Collection jobs, intervals, timeouts, optional collectors, cache fields, and service management are covered in the [documentation](DOCUMENTATION.md).
-
-## Documentation
-
-- **[DOCUMENTATION.md](DOCUMENTATION.md)** — installation, dependencies, configuration, service management, cache format, metric catalogue, collector development, performance, and troubleshooting.
-- **[CHANGELOG.md](CHANGELOG.md)** — release history and notable changes.
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — contribution guidance.
-
-## Privacy note
-
-The cache is stored under `/run/system-telemetry/` and is world-readable by default. Depending on enabled jobs and configuration, it can contain local network addresses, DNS information, public IP results, hardware identifiers, and device-health data. Review the network-related settings before deploying on a multi-user machine. The documentation describes the available privacy controls.
-
-## Project status
-
-- **Current release:** `2.7.0`
-- **Configuration format:** `4`
-- **Cache schema:** `2`
-
-System Telemetry is intended for Linux systems using systemd. Optional hardware interfaces and utilities determine which metrics are available; their absence should not prevent unrelated collectors from running.
+Use Git patches for incremental implementation updates. See [DOCUMENTATION.md](DOCUMENTATION.md) for architecture and current limitations, and [docs/SOURCE_SELECTION.md](docs/SOURCE_SELECTION.md) for the selected source of each implemented metric.

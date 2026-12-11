@@ -1,0 +1,26 @@
+[Unit]
+Description=System-Telemetry hardware monitoring service
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+RuntimeDirectory=system-telemetry
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /usr/lib/system-telemetry/telemetry.py --config-dir /etc/system-telemetry
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+KillMode=mixed
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run/system-telemetry
+ReadOnlyPaths=/sys /proc
+
+[Install]
+WantedBy=multi-user.target

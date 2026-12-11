@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "device": "disk",
+  "jobs": [
+    {
+      "name": "controller_info",
+      "collector": "disk.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 1500,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "nvme_controller_info",
+          "source": "sysfs",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "namespace_info",
+      "collector": "disk.collect_metric",
+      "enabled": true,
+      "interval_ms": 600000,
+      "timeout_ms": 1500,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "nvme_namespace_info",
+          "source": "sysfs",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "temperature",
+      "collector": "disk.collect_metric",
+      "enabled": true,
+      "interval_ms": 2000,
+      "timeout_ms": 1500,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "nvme_temperature",
+          "source": "hwmon",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "io",
+      "collector": "disk.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "nvme_io",
+          "source": "block_sysfs",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    },
+    {
+      "name": "smart",
+      "collector": "disk.collect_metric",
+      "enabled": true,
+      "interval_ms": 5000,
+      "timeout_ms": 5000,
+      "priority": 30,
+      "settings": {
+        "metric": {
+          "name": "nvme_smart",
+          "source": "ioctl",
+          "enabled": true
+        },
+        "dev_root": "/dev"
+      }
+    }
+  ]
+}

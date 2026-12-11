@@ -1,377 +1,302 @@
-"""Generic static and dynamic CPU telemetry collectors.
-
-Sensor-backed CPU metrics are opt-in. Configure exact lm-sensors identifiers
-under global.cpu_sensors; this module does not guess chip or sensor names.
-"""
 from __future__ import annotations
-
-import math
-import platform
 import re
-import statistics
 import time
-from concurrent.futures import ThreadPoolExecutor
-
-import sys
+import threading
 from pathlib import Path
+from typing import Any
+from core.models import Metric
+from core.metrics import _slug, _unit, _metric
+from core.registry import register
+from core.hwmon import HwmonReader, read_text
 
-ROOT = str(Path(__file__).resolve().parents[1])
-if ROOT not in sys.path:
-	sys.path.insert(0, ROOT)
-
-from helpers.common import metric
-from .sensors import flatten_readings, read_sensor_snapshot
-
-SENSOR_METRICS = {
-    "temperature": ("cpu.temperature_c", "°C"),
-    "voltage": ("cpu.voltage_v", "V"),
-    "power": ("cpu.power_w", "W"),
-}
-
-ENERGY_TO_JOULES = {
-    "uJ": 1e-6,
-    "mJ": 1e-3,
-    "J": 1.0,
-    "kJ": 1e3,
-    "Wh": 3600.0,
-    "kWh": 3.6e6,
-}
-POWER_TO_WATTS = {
-    "uW": 1e-6,
-    "mW": 1e-3,
-    "W": 1.0,
-    "kW": 1e3,
-}
-
-def _read_cpuinfo(path=Path("/proc/cpuinfo")):
-    text = path.read_text(encoding="utf-8", errors="replace")
-    records = []
-    for block in re.split(r"\n\s*\n", text.strip()):
-        record = {}
-        for line in block.splitlines():
-            if ":" in line:
-                key, value = line.split(":", 1)
-                record[key.strip()] = value.strip()
-        if record:
-            records.append(record)
-    return records
-
-def _integer_field(records, key):
-    values = set()
-    for record in records:
-        value = record.get(key)
-        if value is not None:
-            try:
-                values.add(int(value))
-            except (TypeError, ValueError):
-                pass
-    return values
-
-def _cache_size_bytes(text):
-    match = re.fullmatch(r"\s*(\d+)\s*([KMG]?)\s*", text, re.IGNORECASE)
-    if not match:
-        raise ValueError(f"unsupported cache size: {text!r}")
-    return int(match.group(1)) * {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}[match.group(2).upper()]
-
-def _collect_cache_totals(root):
-    totals = {1: 0, 2: 0, 3: 0}
-    seen = set()
-    for index in root.glob("cpu[0-9]*/cache/index*"):
-        try:
-            level = int((index / "level").read_text().strip())
-            if level not in totals:
-                continue
-            cache_type = (index / "type").read_text().strip().lower()
-            shared = (index / "shared_cpu_list").read_text().strip()
-            size = _cache_size_bytes((index / "size").read_text())
-        except (OSError, ValueError):
+def parse_cpuinfo(path: Path) -> dict[str, str]:
+    text = read_text(path)
+    if not text:
+        return {}
+    result: dict[str, str] = {}
+    aliases = {"vendor_id": "vendor_id", "model name": "model_name", "cpu family": "cpu_family",
+               "model": "model", "stepping": "stepping", "microcode": "microcode"}
+    for line in text.splitlines():
+        if ":" not in line:
             continue
-        identity = (level, cache_type, shared)
-        if identity not in seen:
-            seen.add(identity)
-            totals[level] += size
-    return totals if seen else None
-
-def _collect_frequency_limits(root=Path("/sys/devices/system/cpu/cpufreq")):
-    minimums, maximums = [], []
-    for policy in root.glob("policy*"):
-        for filename, target in (("cpuinfo_min_freq", minimums), ("cpuinfo_max_freq", maximums)):
-            try:
-                value = int((policy / filename).read_text().strip())
-                if value > 0:
-                    target.append(value / 1000.0)
-            except (OSError, ValueError):
-                pass
-    return (
-        round(min(minimums), 1) if minimums else None,
-        round(max(maximums), 1) if maximums else None,
-    )
-
-def _collect_topology(root=Path("/sys/devices/system/cpu")):
-    core_pairs, package_ids = set(), set()
-    for cpu_dir in root.glob("cpu[0-9]*"):
-        topology = cpu_dir / "topology"
-        try:
-            package = int((topology / "physical_package_id").read_text().strip())
-            core = int((topology / "core_id").read_text().strip())
-            package_ids.add(package)
-            core_pairs.add((package, core))
-        except (OSError, ValueError):
-            continue
-    return len(core_pairs) or None, len(package_ids) or None
-
-def collect_static(settings):
-    records = _read_cpuinfo()
-    first = records[0] if records else {}
-    name = next((first.get(key) for key in ("model name", "Hardware", "Processor", "Model")
-                 if first.get(key)), None)
-    vendor = first.get("vendor_id") or first.get("CPU implementer")
-    physical_ids = _integer_field(records, "physical id")
-    core_pairs = set()
-    for record in records:
-        try:
-            core_pairs.add((int(record.get("physical id", 0)), int(record["core id"])))
-        except (KeyError, TypeError, ValueError):
-            pass
-    cpu_root = Path("/sys/devices/system/cpu")
-    logical_count = len(records) or len(list(cpu_root.glob("cpu[0-9]*")))
-    topology_cores, topology_sockets = _collect_topology(cpu_root)
-    physical_count = topology_cores or len(core_pairs) or None
-    socket_count = topology_sockets or len(physical_ids) or (len({p for p, _ in core_pairs}) or None)
-    cache = _collect_cache_totals(cpu_root)
-    min_mhz, max_mhz = _collect_frequency_limits()
-    return {
-        "cpu.name": metric(name, "text"),
-        "cpu.vendor": metric(vendor, "text"),
-        "cpu.architecture": metric(platform.machine() or None, "text"),
-        "cpu.logical_cores": metric(logical_count, "count"),
-        "cpu.physical_cores": metric(physical_count, "count"),
-        "cpu.sockets": metric(socket_count, "count"),
-        "cpu.family": metric(first.get("cpu family"), "text"),
-        "cpu.model": metric(first.get("model"), "text"),
-        "cpu.stepping": metric(first.get("stepping"), "text"),
-        "cpu.microcode": metric(first.get("microcode"), "text"),
-        "cpu.cache_l1_bytes": metric(cache[1] if cache else None, "bytes"),
-        "cpu.cache_l2_bytes": metric(cache[2] if cache else None, "bytes"),
-        "cpu.cache_l3_bytes": metric(cache[3] if cache else None, "bytes"),
-        "cpu.frequency_min_mhz": metric(min_mhz, "MHz"),
-        "cpu.frequency_max_mhz": metric(max_mhz, "MHz"),
-    }
-
-def _cpu_counters():
-    fields = Path("/proc/stat").read_text().splitlines()[0].split()
-    if not fields or fields[0] != "cpu":
-        raise RuntimeError("aggregate CPU counters unavailable")
-    values = [int(value) for value in fields[1:]]
-    if len(values) < 4:
-        raise RuntimeError("incomplete aggregate CPU counters")
-    return sum(values[:8]), values[3] + (values[4] if len(values) > 4 else 0)
-
-def _collect_utilization(sample_ms):
-    before = _cpu_counters()
-    time.sleep(max(25, min(int(sample_ms), 1000)) / 1000.0)
-    after = _cpu_counters()
-    total = after[0] - before[0]
-    idle = after[1] - before[1]
-    if total <= 0:
-        return None
-    return round(max(0.0, min(100.0, 100.0 * (1.0 - idle / total))), 1)
-
-def _collect_current_frequency(root=Path("/sys/devices/system/cpu/cpufreq")):
-    values = []
-    for policy in root.glob("policy*"):
-        try:
-            value = int((policy / "scaling_cur_freq").read_text().strip())
-            if value > 0:
-                values.append(value / 1000.0)
-        except (OSError, ValueError):
-            continue
-    if not values:
-        # Some drivers expose per-CPU cpufreq directories instead of policies.
-        for cpu_dir in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):
-            try:
-                value = int((cpu_dir / "cpufreq/scaling_cur_freq").read_text().strip())
-                if value > 0:
-                    values.append(value / 1000.0)
-            except (OSError, ValueError):
-                continue
-    return round(statistics.mean(values), 1) if values else None
-
-def _read_sensor_snapshot(timeout_ms):
-    return read_sensor_snapshot({"timeout_ms": timeout_ms})
-
-
-def _flatten_sensor_snapshot(data):
-    return flatten_readings(data)
-
-
-def _power_watts(first_value, second_value, power_config, elapsed, sample_error=None):
-    """Convert a sampled power source to watts.
-
-    Instantaneous wattage sensors need one reading. Energy counters need two
-    readings separated by the configured sampling window.
-    """
-    sensor_id = power_config["sensor"]
-    sensor_type = power_config["sensor-type"]
-    unit = power_config["unit"]
-    status = {
-        "sensor": sensor_id,
-        "sensor_type": sensor_type,
-        "unit": unit,
-        "available": second_value is not None,
-        "error": None,
-    }
-
-    if sample_error:
-        status["calculation_status"] = "unavailable"
-        status["error"] = sample_error
-        return None, status
-
-    if sensor_type == "wattage":
-        if second_value is None:
-            status["calculation_status"] = "unavailable"
-            status["error"] = "configured wattage sensor was not present in the lm-sensors snapshot"
-            return None, status
-        watts = second_value * POWER_TO_WATTS[unit]
-        if not math.isfinite(watts):
-            status["calculation_status"] = "invalid_reading"
-            status["error"] = "converted wattage is not finite"
-            return None, status
-        status["calculation_status"] = "direct"
-        return round(watts, 2), status
-
-    if first_value is None or second_value is None:
-        status["calculation_status"] = "unavailable"
-        status["error"] = (
-            "first energy sample was unavailable" if first_value is None
-            else "second energy sample was unavailable"
-        )
-        return None, status
-
-    if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or elapsed <= 0:
-        status["calculation_status"] = "invalid_interval"
-        status["error"] = "energy sample interval must be positive"
-        return None, status
-
-    status["sample_interval_ms"] = round(elapsed * 1000.0, 3)
-    delta = second_value - first_value
-    if delta < 0:
-        status["calculation_status"] = "counter_reset"
-        status["error"] = "energy counter decreased between samples"
-        return None, status
-
-    watts = (delta * ENERGY_TO_JOULES[unit]) / elapsed
-    if not math.isfinite(watts):
-        status["calculation_status"] = "invalid_reading"
-        status["error"] = "calculated wattage is not finite"
-        return None, status
-    status["calculation_status"] = "calculated"
-    return round(watts, 2), status
-
-
-def _collect_configured_sensor_metrics(configured, settings):
-    """Collect configured CPU sensor metrics independently of CPU utilization."""
-    result = {}
-    status = {}
-    timeout_ms = settings["timeout_ms"]
-    power_config = configured.get("power")
-    energy_power = (
-        isinstance(power_config, dict)
-        and power_config.get("sensor-type") == "energy"
-    )
-
-    first_readings = {}
-    first_sample_time = None
-    first_error = None
-    try:
-        first_readings = _flatten_sensor_snapshot(_read_sensor_snapshot(timeout_ms))
-        first_sample_time = time.monotonic()
-    except Exception as exc:
-        first_error = f"{type(exc).__name__}: {exc}"
-
-    second_readings = first_readings
-    second_sample_time = first_sample_time
-    second_error = None
-
-    # Only cumulative energy sources need a second snapshot and sampling delay.
-    # Instantaneous wattage sources use the first snapshot directly.
-    if energy_power and first_error is None:
-        sample_ms = max(25, min(int(settings.get("cpu_power_sample_ms", 500)), 1000))
-        time.sleep(sample_ms / 1000.0)
-        try:
-            second_readings = _flatten_sensor_snapshot(_read_sensor_snapshot(timeout_ms))
-            second_sample_time = time.monotonic()
-        except Exception as exc:
-            second_error = f"{type(exc).__name__}: {exc}"
-
-    # Prefer the freshest successful snapshot. Preserve the first snapshot for
-    # temperature/voltage if the second energy-counter read fails.
-    sensor_readings = second_readings if second_error is None else first_readings
-    sensor_error = first_error
-
-    for alias, sensor_config in configured.items():
-        metric_id, unit = SENSOR_METRICS[alias]
-        sensor_id = sensor_config["sensor"] if alias == "power" else sensor_config
-
-        if alias == "power":
-            if energy_power:
-                first_value = first_readings.get(sensor_id) if first_error is None else None
-                second_value = second_readings.get(sensor_id) if second_error is None else None
-                sample_error = first_error or second_error
-                elapsed = (
-                    second_sample_time - first_sample_time
-                    if first_sample_time is not None and second_sample_time is not None
-                    else None
-                )
-                watts, power_status = _power_watts(
-                    first_value, second_value, sensor_config, elapsed, sample_error
-                )
-            else:
-                value = sensor_readings.get(sensor_id)
-                watts, power_status = _power_watts(
-                    None, value, sensor_config, 0, sensor_error
-                )
-            result[metric_id] = metric(watts, unit)
-            status[alias] = power_status
-        else:
-            value = sensor_readings.get(sensor_id)
-            error = sensor_error
-            if error is None and value is None:
-                error = "configured sensor identifier was not present in the lm-sensors snapshot"
-            result[metric_id] = metric(round(value, 2) if value is not None else None, unit)
-            status[alias] = {
-                "sensor": sensor_id,
-                "available": value is not None,
-                "error": error,
-            }
-
-    return result, status
-
-
-def collect_dynamic(settings):
-    result = {
-        "cpu.frequency_mhz": metric(_collect_current_frequency(), "MHz"),
-    }
-    configured = settings.get("cpu_sensors", {})
-
-    if configured:
-        # The scheduler already runs this collector in a worker thread. Use two
-        # lightweight child threads so the independent utilization and sensor
-        # sampling windows overlap rather than adding their delays together.
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="cpu-sampler") as samplers:
-            utilization_future = samplers.submit(
-                _collect_utilization, settings.get("cpu_utilization_sample_ms", 500)
-            )
-            sensors_future = samplers.submit(
-                _collect_configured_sensor_metrics, configured, settings
-            )
-            utilization = utilization_future.result()
-            sensor_metrics, sensor_status = sensors_future.result()
-        result.update(sensor_metrics)
-    else:
-        utilization = _collect_utilization(settings.get("cpu_utilization_sample_ms", 500))
-        sensor_status = {}
-
-    result["cpu.utilization_pct"] = metric(utilization, "%")
-    result["cpu.sensor_status"] = metric(sensor_status, "json")
+        key, value = (part.strip() for part in line.split(":", 1))
+        if key in aliases and aliases[key] not in result:
+            result[aliases[key]] = value
     return result
+
+def parse_size(value: str | None) -> int | None:
+    if not value:
+        return None
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMG]?)\s*", value, re.I)
+    if not match:
+        return None
+    factor = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}[match.group(2).upper()]
+    return int(float(match.group(1)) * factor)
+
+def cpu_list_count(value: str) -> int:
+    count = 0
+    for item in value.split(","):
+        if not item:
+            continue
+        if "-" in item:
+            first, last = (int(part) for part in item.split("-", 1))
+            count += max(0, last - first + 1)
+        else:
+            count += 1
+    return count
+
+class CPUCollector(HwmonReader):
+    def __init__(self, sys_root: Path, proc_root: Path):
+        super().__init__(sys_root)
+        self.proc_root = proc_root
+        self.previous_energy: dict[str, tuple[float, float]] = {}
+        # Keep only the cumulative counters needed for user, system, and total
+        # utilization. Other /proc/stat categories contribute to the denominator
+        # but are not exposed or individually calculated.
+        self.previous_cpu_stats: dict[str, tuple[int, int, int, int, int]] = {}
+
+
+
+
+    def cache_fields(self) -> dict[str, int]:
+        base = self.sys_root / "devices/system/cpu/cpu0/cache"
+        found: dict[str, int] = {}
+        for idx in base.glob("index*"):
+            level, kind = read_text(idx / "level"), read_text(idx / "type")
+            size = parse_size(read_text(idx / "size"))
+            if not level or not kind or size is None:
+                continue
+            if level == "1" and kind == "Data": found["l1_data_bytes"] = size
+            elif level == "1" and kind == "Instruction": found["l1_instruction_bytes"] = size
+            elif level == "2": found["l2_bytes"] = size
+            elif level == "3": found["l3_bytes"] = size
+        return found
+
+    def topology_fields(self) -> dict[str, int | str]:
+        cpu_root = self.sys_root / "devices/system/cpu"
+        online = read_text(cpu_root / "online") or ""
+        cpus = list(cpu_root.glob("cpu[0-9]*"))
+        physical_ids: set[tuple[str, str]] = set()
+        for cpu in cpus:
+            package = read_text(cpu / "topology/physical_package_id") or "0"
+            core = read_text(cpu / "topology/core_id") or cpu.name[3:]
+            physical_ids.add((package, core))
+        return {"online_cpus": online, "online_cpu_count": cpu_list_count(online),
+                "logical_cpus": len(cpus), "physical_cores": len(physical_ids)}
+
+    def cpufreq_fields(self, wanted: set[str]) -> list[tuple[str, dict[str, float]]]:
+        results = []
+        root = self.sys_root / "devices/system/cpu/cpufreq"
+        for policy in sorted(root.glob("policy*"), key=lambda p: int(re.sub(r"\D", "", p.name) or 0)):
+            related = read_text(policy / "related_cpus") or "unknown"
+            cpu_id = related.split()[0]
+            fields: dict[str, float] = {}
+            sources = {"current_mhz": "scaling_cur_freq", "minimum_mhz": "scaling_min_freq", "maximum_mhz": "scaling_max_freq"}
+            for target in wanted:
+                raw = read_text(policy / sources[target])
+                if raw is not None:
+                    try:
+                        fields[target] = float(raw) / 1000.0
+                    except ValueError:
+                        pass
+            if fields:
+                results.append((cpu_id, fields))
+        return results
+
+    def cpu_usage(self, wanted: set[str] | None = None) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
+        text = read_text(self.proc_root / "stat")
+        if not text:
+            return []
+        requested = wanted if wanted is not None else {"usage_user", "usage_system", "usage_total"}
+        requested = requested & {"usage_user", "usage_system", "usage_total"}
+        if not requested:
+            return []
+
+        output = []
+        for line in text.splitlines():
+            parts = line.split()
+            if not parts or not re.fullmatch(r"cpu(?:\d+)?", parts[0]) or len(parts) < 9:
+                continue
+            try:
+                # The first eight counters form Linux's aggregate CPU-time
+                # denominator. Guest time is a subset of user time and must be
+                # subtracted to avoid double counting user execution.
+                counters = [int(value) for value in parts[1:9]]
+                guest = int(parts[9]) if len(parts) > 9 else 0
+            except ValueError:
+                continue
+
+            total = sum(counters)
+            user = counters[0]
+            system = counters[2]
+            idle = counters[3]
+            name = parts[0]
+            current = (total, user, system, idle, guest)
+            previous = self.previous_cpu_stats.get(name)
+            self.previous_cpu_stats[name] = current
+            if previous is None:
+                continue
+
+            delta_total = total - previous[0]
+            if delta_total <= 0:
+                continue
+
+            fields: dict[str, float] = {}
+            scale = 100.0 / delta_total
+            if "usage_user" in requested:
+                delta_user = max(0, user - previous[1])
+                delta_guest = max(0, guest - previous[4])
+                fields["usage_user"] = max(0, delta_user - delta_guest) * scale
+            if "usage_system" in requested:
+                fields["usage_system"] = max(0, system - previous[2]) * scale
+            if "usage_total" in requested:
+                delta_idle = max(0, idle - previous[3])
+                fields["usage_total"] = max(0.0, min(100.0, 100.0 - delta_idle * scale))
+
+            tags = {"cpu": name[3:]} if name != "cpu" else {"cpu": "cpu-total"}
+            if fields:
+                output.append(("cpu", fields, tags))
+        return output
+
+    def collect_metric(self, metric: dict[str, Any]) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
+        name, source = metric["name"], metric["source"]
+        if source == "derived":
+            return []
+        if source == "procfs" and name == "cpu_identity":
+            values = parse_cpuinfo(self.proc_root / "cpuinfo")
+            # Prometheus samples are numeric; expose string identity attributes
+            # as labels on a single *_info gauge instead of string fields, which
+            # the Prometheus output cannot represent as samples.
+            tags = {key: values[key] for key in metric.get("fields", []) if key in values}
+            return [(name, {"info": 1}, tags)] if tags else []
+        if source == "procfs" and name == "cpu_usage":
+            return self.cpu_usage(set(metric.get("fields", [])))
+        if source == "sysfs" and name == "cpu_topology":
+            return [(name, self.topology_fields(), None)]
+        if source == "sysfs" and name == "cpu_cache":
+            return [(name, self.cache_fields(), None)]
+        if source == "cpufreq":
+            wanted = set(metric.get("fields", []))
+            return [(name, {k: v for k, v in fields.items() if k in wanted}, {"cpu": cpu_id})
+                    for cpu_id, fields in self.cpufreq_fields(wanted)]
+        if source == "availability":
+            status = {f"{chip}_available": self.discover_chip(chip) is not None for chip in metric.get("chips", [])}
+            return [(name, status, None)]
+        if source == "hwmon" and name in ("cpu_temperature", "cpu_voltage"):
+            values = {}
+            for sensor in metric.get("sensors", []):
+                value = self.hwmon_value(sensor["chip"], sensor["label"])
+                if value is not None:
+                    values[sensor["field"]] = value * float(sensor.get("scale", 1.0))
+            return [(name, values, None)]
+        if source == "hwmon" and name == "cpu_energy":
+            energy_values: dict[str, float] = {}
+            power_values: dict[str, float] = {}
+            now = time.monotonic()
+            chip = metric["chip"]
+            available = self.discover_chip(chip) is not None
+            output: list[tuple[str, dict[str, Any], dict[str, str] | None]] = [
+                ("cpu_sensor_status", {f"{metric.get('source_status_chip', chip)}_available": available}, None)
+            ]
+            if not available:
+                return output
+            for sensor in metric.get("sensors", []):
+                raw = self.hwmon_value(chip, sensor["label"])
+                if raw is None:
+                    continue
+                joules = raw * float(metric.get("unit_scale", 1.0))
+                field = sensor["field"]
+                energy_values[field] = joules
+                previous = self.previous_energy.get(field)
+                if previous:
+                    old_j, old_t = previous
+                    elapsed = now - old_t
+                    if elapsed > 0 and joules >= old_j:
+                        power_values[field.replace("_j", "_average_w")] = (joules - old_j) / elapsed
+                self.previous_energy[field] = (joules, now)
+            output.append(("cpu_energy", energy_values, None))
+            output.append(("cpu_power", power_values, None))
+            return output
+        return []
+
+
+def _flatten_cpu(records: list[tuple[str, dict[str, Any], dict[str, str] | None]]) -> dict[str, Metric]:
+    result: dict[str, Metric] = {}
+    identity_map = {
+        "vendor_id": "vendor", "model_name": "model", "cpu_family": "family",
+        "model": "model_id", "stepping": "stepping", "microcode": "microcode",
+    }
+    for measurement, fields, tags in records:
+        tags = tags or {}
+        if measurement == "cpu_identity":
+            for key, value in tags.items():
+                _metric(result, f"cpu.{identity_map.get(key, _slug(key))}", value, "procfs")
+            continue
+        if measurement == "cpu":
+            cpu = "cpu_total" if tags.get("cpu") == "cpu-total" else f"cpu{_slug(tags.get('cpu', 'unknown'))}"
+            for field, value in fields.items():
+                _metric(result, f"cpu.{cpu}.{field}_pct", value, "procfs")
+            continue
+        if measurement in ("cpu_frequency", "cpu_frequency_limits"):
+            cpu = f"cpu{_slug(tags.get('cpu', 'all'))}"
+            for field, value in fields.items():
+                _metric(result, f"cpu.{cpu}.frequency_{field}", value, "sysfs")
+            continue
+        if measurement in ("cpu_energy", "cpu_power"):
+            group = "energy" if measurement == "cpu_energy" else "power"
+            for field, value in fields.items():
+                _metric(result, f"cpu.{group}.{field}", value, "hwmon-energy-counter" if group == "power" else "hwmon")
+            continue
+        if measurement == "cpu_temperature":
+            for field, value in fields.items():
+                _metric(result, f"cpu.temperature.{field}", value, "hwmon")
+            continue
+        if measurement == "cpu_voltage":
+            for field, value in fields.items():
+                _metric(result, f"cpu.voltage.{field}", value, "hwmon")
+            continue
+        if measurement == "cpu_sensor_status":
+            for field, value in fields.items():
+                _metric(result, f"cpu.sensor_status.{field}", value, "hwmon")
+            continue
+        group = {"cpu_topology": "topology", "cpu_cache": "cache"}.get(
+            measurement, _slug(measurement.removeprefix("cpu_"))
+        )
+        for field, value in fields.items():
+            _metric(result, f"cpu.{group}.{field}", value, "sysfs")
+
+    if "cpu.temperature.package_c" in result:
+        result["cpu.temperature_c"] = result["cpu.temperature.package_c"]
+    if "cpu.voltage.vcore_v" in result:
+        result["cpu.voltage_v"] = result["cpu.voltage.vcore_v"]
+    if "cpu.power.socket_average_w" in result:
+        result["cpu.power_w"] = result["cpu.power.socket_average_w"]
+    if "cpu.cpu_total.usage_total_pct" in result:
+        result["cpu.utilization_pct"] = result["cpu.cpu_total.usage_total_pct"]
+    frequencies: Any = [m.value for k, m in result.items() if re.fullmatch(r"cpu\.cpu[0-9]+\.frequency_current_mhz", k)]
+    if frequencies:
+        result["cpu.frequency_mhz"] = Metric(round(sum(frequencies) / len(frequencies), 3), "MHz", "sysfs")
+    minimums: Any = [m.value for k, m in result.items() if re.fullmatch(r"cpu\.cpu[0-9]+\.frequency_minimum_mhz", k)]
+    maximums: Any = [m.value for k, m in result.items() if re.fullmatch(r"cpu\.cpu[0-9]+\.frequency_maximum_mhz", k)]
+    if minimums:
+        result["cpu.frequency_min_mhz"] = Metric(min(minimums), "MHz", "sysfs")
+    if maximums:
+        result["cpu.frequency_max_mhz"] = Metric(max(maximums), "MHz", "sysfs")
+    return result
+
+_STATE: dict[tuple[str, str], CPUCollector] = {}
+_STATE_LOCK = threading.Lock()
+
+@register("cpu.collect_metric")
+def collect_cpu_metric(settings: dict[str, Any]) -> dict[str, Metric]:
+    metric = settings.get("metric")
+    if not isinstance(metric, dict):
+        raise ValueError("settings.metric must be an object")
+    sys_root = Path(settings.get("sys_root", "/sys"))
+    proc_root = Path(settings.get("proc_root", "/proc"))
+    key = (str(sys_root), str(proc_root))
+    with _STATE_LOCK:
+        collector = _STATE.get(key)
+        if collector is None:
+            collector = _STATE[key] = CPUCollector(sys_root, proc_root)
+    return _flatten_cpu(collector.collect_metric(metric))

@@ -1,233 +1,180 @@
-from __future__ import annotations
-
+import sys
 import tempfile
 import unittest
+from typing import Any
 from pathlib import Path
-from unittest.mock import patch
 
-from collectors import memory
-from telemetry import commit_job
+from collectors import memory as MODULE
 
+class MemoryCollectorTests(unittest.TestCase):
+    def test_meminfo_values_are_normalized_to_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "meminfo"
+            path.write_text("MemTotal:       32768000 kB\nHugePages_Total: 4\nBad: nope kB\n")
+            values = MODULE.parse_meminfo(path)
+            self.assertEqual(values["MemTotal"], 32768000 * 1024)
+            self.assertEqual(values["HugePages_Total"], 4)
+            self.assertNotIn("Bad", values)
 
-class MemoryParserTests(unittest.TestCase):
-    def test_meminfo_parser_converts_kib_to_bytes_and_skips_bad_lines(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'meminfo'
-            path.write_text('MemTotal:  1024 kB\nMalformed line\nBad: nope kB\nHuge: 7\n')
-            self.assertEqual(memory._read_meminfo(path), {'MemTotal': 1024 * 1024, 'Huge': 7})
+    def test_psi_parser_emits_scope_tagged_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memory"
+            path.write_text("some avg10=0.12 avg60=0.05 avg300=0.01 total=1234\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12\n")
+            records = MODULE.parse_psi(path)
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0][2], {"scope": "some"})
+            self.assertAlmostEqual(records[0][1]["avg10"], 0.12)
+            self.assertEqual(records[0][1]["total_us"], 1234)
 
-    def test_pressure_parser_reads_some_and_full(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'memory'
-            path.write_text(
-                'some avg10=1.25 avg60=0.50 avg300=0.10 total=12345\n'
-                'full avg10=0.25 avg60=0.10 avg300=0.01 total=456\n'
-            )
-            self.assertEqual(memory._read_pressure(path), {
-                'some': {'avg10': 1.25, 'avg60': 0.5, 'avg300': 0.1, 'total': 12345},
-                'full': {'avg10': 0.25, 'avg60': 0.1, 'avg300': 0.01, 'total': 456},
-            })
+    def test_ddr5_spd_identity_capacity_and_crc(self):
+        raw = bytearray(1024)
+        raw[2] = 0x12
+        raw[3] = 0x02
+        raw[4] = 4  # 16-Gbit die
+        raw[6] = 1 << 5  # x8 device width
+        raw[7] = 3 << 5  # 8 bank groups
+        raw[234] = 0  # one rank
+        raw[235] = (1 << 5) | 2  # two subchannels, 32-bit channel bus
+        raw[521:551] = b"CMK32GX5M2B6000C40".ljust(30, b" ")
+        crc = MODULE.crc16_jedec(bytes(raw[:510]))
+        raw[510:512] = crc.to_bytes(2, "little")
+        decoded: Any = MODULE.decode_ddr5_spd(bytes(raw), "6-0050")
+        self.assertEqual(decoded["dram_type"], "DDR5")
+        self.assertEqual(decoded["module_type"], "UDIMM")
+        self.assertEqual(decoded["capacity_gib"], 16)
+        self.assertEqual(decoded["ranks"], 1)
+        self.assertTrue(decoded["crc_valid"])
+        self.assertEqual(decoded["part_number"], "CMK32GX5M2B6000C40")
 
-    def test_zram_mm_stat_maps_kernel_fields(self):
-        with tempfile.TemporaryDirectory() as directory:
-            device = Path(directory) / 'zram0'
-            device.mkdir()
-            (device / 'disksize').write_text(str(8 * 1024**3))
-            (device / 'mm_stat').write_text('1048576 524288 600000 0 700000 2 3 4 5')
-            result = memory._read_zram_device(device)
-            self.assertEqual(result['disksize'], 8 * 1024**3)
-            self.assertEqual(result['original'], 1048576)
-            self.assertEqual(result['compressed'], 524288)
-            self.assertEqual(result['memory_used'], 600000)
-            self.assertEqual(result['memory_limit'], 0)
+    def test_spd_rejects_unknown_or_short_payload(self):
+        self.assertIsNone(MODULE.decode_ddr5_spd(bytes(128), "slot"))
+        raw = bytearray(512)
+        raw[2] = 0x0C
+        self.assertIsNone(MODULE.decode_ddr5_spd(bytes(raw), "slot"))
 
+    def test_raphael_umc_decoder_reads_primary_and_secondary_timings(self):
+        regs = {}
+        base = 0
+        regs[base | 0x50DF0] = 0
+        regs[base | 0x50000] = 1
+        regs[base | 0x50004] = 0
+        regs[base | 0x50008] = 0
+        regs[base | 0x5000C] = 0
+        regs[base | 0x50100] = 0x80000701
+        regs[base | 0x50D6C] = 0
+        regs[base | 0x50200] = 0x000507D0  # 2000 MHz MCLK
+        regs[base | 0x50204] = 0x22224024
+        regs[base | 0x50208] = 0x00220062
+        regs[base | 0x5020C] = 0x0F000A08
+        regs[base | 0x50210] = 0x20
+        regs[base | 0x50214] = 0x00140522
+        regs[base | 0x50218] = 0x3C
+        regs[base | 0x50220] = 0x03010A0A
+        regs[base | 0x50224] = 0x0D010809
+        regs[base | 0x50228] = 0x00000F08
+        regs[base | 0x50230] = 0x00C01E61
+        regs[base | 0x50234] = 0x20202A2A
+        regs[base | 0x50250] = 0x00070000
+        regs[base | 0x50254] = 0x0F0D0600
+        regs[base | 0x50258] = 0x06102412
+        regs[base | 0x5012C] = 0
+        regs[base | 0x500D0] = 0
+        regs[base | 0x500D4] = 0
+        regs[base | 0x50260] = 0x01B70332
+        regs[base | 0x502C0] = 0x003C017B
 
-class MemoryCollectionTests(unittest.TestCase):
-    def setUp(self):
-        self.meminfo = {
-            'MemTotal': 8 * 1024**3,
-            'MemAvailable': 3 * 1024**3,
-            'MemFree': 2 * 1024**3,
-            'Cached': 1 * 1024**3,
-            'Buffers': 128 * 1024**2,
-            'Shmem': 64 * 1024**2,
-            'Slab': 256 * 1024**2,
-            'SReclaimable': 192 * 1024**2,
-            'SUnreclaim': 64 * 1024**2,
-            'Active': 2 * 1024**3,
-            'Inactive': 1 * 1024**3,
-            'Dirty': 16 * 1024**2,
-            'Writeback': 8 * 1024**2,
-            'SwapTotal': 2 * 1024**3,
-            'SwapFree': 512 * 1024**2,
-        }
+        def read(address):
+            if address not in regs:
+                raise OSError("register not available")
+            return regs[address]
 
-    def test_configured_ram_temperature_reads_exact_lm_sensors_identifier(self):
-        sensor_id = 'spd5118-i2c-6-50.temp1.temp1_input'
-        snapshot = {
-            'spd5118-i2c-6-50': {
-                'Adapter': 'SMBus PIIX4 adapter port 0 at 0b00',
-                'temp1': {'temp1_input': 41.0},
-            }
-        }
-        with patch.object(memory, '_read_meminfo', return_value=self.meminfo), \
-             patch.object(memory, '_read_pressure', side_effect=OSError), \
-             patch.object(memory, '_collect_zram', return_value={}), \
-             patch.object(memory, 'read_sensor_snapshot', return_value=snapshot):
-            result = memory.collect_dynamic({
-                'timeout_ms': 500,
-                'memory_sensors': {'temperature': sensor_id},
-            })
-        self.assertEqual(result['memory.ram.temperature_c']['value'], 41.0)
-        status = result['memory.sensor_status']['value']['temperature']
-        self.assertEqual(status['sensor'], sensor_id)
-        self.assertTrue(status['available'])
-        self.assertIsNone(status['error'])
+        records = MODULE.read_raphael_umc(read)
+        self.assertEqual(len(records), 1)
+        measurement, fields, tags = records[0]
+        self.assertEqual(measurement, "memory_controller")
+        self.assertEqual(tags, {"channel": "0"})
+        self.assertEqual(fields["mclk_mhz"], 2000.0)
+        self.assertEqual(fields["data_rate_mts"], 4000)
+        self.assertEqual((fields["tcl"], fields["trcd_rd"], fields["trp"], fields["tras"], fields["trc"]), (36, 34, 34, 64, 98))
+        self.assertEqual(fields["trfc1"], 818)
+        self.assertEqual(fields["trfc2"], 439)
 
-    def test_configured_ram_temperature_reports_missing_sensor(self):
-        sensor_id = 'missing-chip.temp1.temp1_input'
-        snapshot = {'other-chip': {'temp1': {'temp1_input': 38.0}}}
-        with patch.object(memory, '_read_meminfo', return_value=self.meminfo), \
-             patch.object(memory, '_read_pressure', side_effect=OSError), \
-             patch.object(memory, '_collect_zram', return_value={}), \
-             patch.object(memory, 'read_sensor_snapshot', return_value=snapshot):
-            result = memory.collect_dynamic({
-                'timeout_ms': 500,
-                'memory_sensors': {'temperature': sensor_id},
-            })
-        self.assertIsNone(result['memory.ram.temperature_c']['value'])
-        status = result['memory.sensor_status']['value']['temperature']
-        self.assertFalse(status['available'])
-        self.assertIn('not present', status['error'])
+    def test_perf_format_encodes_event_and_direction_from_sysfs_layout(self):
+        config, config1, config2 = MODULE.encode_perf_event(
+            {"event": "config:0-7", "rdwrmask": "config:8-9"}, 0x0A, 0x02
+        )
+        self.assertEqual(config, 0x20A)
+        self.assertEqual((config1, config2), (0, 0))
 
-    def test_unconfigured_ram_temperature_does_not_query_lm_sensors(self):
-        with patch.object(memory, '_read_meminfo', return_value=self.meminfo), \
-             patch.object(memory, '_read_pressure', side_effect=OSError), \
-             patch.object(memory, '_collect_zram', return_value={}), \
-             patch.object(memory, 'read_sensor_snapshot') as read_sensors:
-            result = memory.collect_dynamic({})
-        self.assertNotIn('memory.ram.temperature_c', result)
-        self.assertNotIn('memory.sensor_status', result)
-        read_sensors.assert_not_called()
+    def test_perf_format_supports_noncontiguous_and_config1_fields(self):
+        config, config1, config2 = MODULE.encode_perf_event(
+            {"event": "config:0-3,8-11", "rdwrmask": "config1:4-5"}, 0xA5, 0x02
+        )
+        self.assertEqual(config, 0x0A05)
+        self.assertEqual(config1, 0x20)
+        self.assertEqual(config2, 0)
 
-    def test_static_collection_reports_only_ram_capacity(self):
-        with patch.object(memory, '_read_meminfo', return_value=self.meminfo):
-            result = memory.collect_static({})
-        self.assertEqual(result, {'memory.ram.total_mib': {'value': 8192.0, 'unit': 'MiB'}})
+    def test_perf_bandwidth_uses_counter_delta_and_multiplex_scaling(self):
+        previous = (100, 1_000_000_000, 1_000_000_000)
+        current = (1_000_100, 2_000_000_000, 2_000_000_000)
+        test_bandwidth: Any = MODULE.calculate_counter_bandwidth(previous, current, 1.0)     
+        self.assertAlmostEqual(test_bandwidth, 0.064)
 
-    def test_dynamic_collection_reports_ram_swap_psi_and_zram(self):
-        pressure = {
-            'some': {'avg10': 1.0, 'avg60': 0.5, 'avg300': 0.1, 'total': 1000},
-            'full': {'avg10': 0.2, 'avg60': 0.1, 'avg300': 0.01, 'total': 200},
-        }
-        zram = {
-            'zram0': {
-                'disksize': 8 * 1024**3,
-                'memory_limit': 0,
-                'original': 1024 * 1024**2,
-                'compressed': 512 * 1024**2,
-                'memory_used': 600 * 1024**2,
-            }
-        }
-        with patch.object(memory, '_read_meminfo', return_value=self.meminfo), \
-             patch.object(memory, '_read_pressure', return_value=pressure), \
-             patch.object(memory, '_collect_zram', return_value=zram):
-            result = memory.collect_dynamic({})
+        multiplexed_previous = (100, 1_000_000_000, 500_000_000)
+        multiplexed = (1_000_100, 2_000_000_000, 750_000_000)
+        test_bandwidth: Any = MODULE.calculate_counter_bandwidth(multiplexed_previous, multiplexed, 1.0)
+        self.assertAlmostEqual(test_bandwidth, 0.256)
+        self.assertIsNone(MODULE.calculate_counter_bandwidth(None, current, 1.0))
 
-        self.assertEqual(result['memory.ram.used_mib']['value'], 5120.0)
-        self.assertEqual(result['memory.ram.available_mib']['value'], 3072.0)
-        self.assertEqual(result['memory.ram.utilization_pct']['value'], 62.5)
-        self.assertEqual(result['memory.swap.total_mib']['value'], 2048.0)
-        self.assertEqual(result['memory.swap.used_mib']['value'], 1536.0)
-        self.assertEqual(result['memory.swap.free_mib']['value'], 512.0)
-        self.assertEqual(result['memory.swap.utilization_pct']['value'], 75.0)
-        self.assertEqual(result['memory.pressure.some_avg10_pct']['value'], 1.0)
-        self.assertEqual(result['memory.pressure.full_total_us']['value'], 200)
-        self.assertEqual(result['memory.zram.zram0.disksize_mib']['value'], 8192.0)
-        self.assertEqual(result['memory.zram.zram0.compression_ratio']['value'], 2.0)
-        self.assertEqual(result['memory.zram.zram0.memory_efficiency_pct']['value'], 170.7)
+    def test_smu_transport_opens_read_only_and_uses_smn_read_ioctl(self):
+        from unittest.mock import patch
+        with patch.object(MODULE.os, "open", return_value=17) as open_mock, \
+             patch.object(MODULE.os, "close") as close_mock, \
+             patch.object(MODULE.fcntl, "ioctl") as ioctl_mock:
+            def ioctl_side_effect(fd, request, transaction, mutate):
+                self.assertEqual(fd, 17)
+                self.assertEqual(request, MODULE.SMU_IOCTL_TRANSACTION)
+                self.assertTrue(mutate)
+                kind, address, _status, *_ = MODULE.SMU_TRANSACTION.unpack(transaction)
+                self.assertEqual((kind, address), (MODULE.SMU_KIND_SMN_READ, 0x50204))
+                transaction[8:12] = (0x01).to_bytes(4, "little")
+                transaction[12:16] = (0x12345678).to_bytes(4, "little")
+                return 0
+            ioctl_mock.side_effect = ioctl_side_effect
+            with MODULE.ReadOnlyRyzenSMU(Path("/dev/ryzen_smu")) as smu:
+                self.assertEqual(smu.read_smn(0x50204), 0x12345678)
+            open_mock.assert_called_once()
+            self.assertEqual(open_mock.call_args.args[1] & MODULE.os.O_ACCMODE, MODULE.os.O_RDONLY)
+            self.assertFalse(open_mock.call_args.args[1] & MODULE.os.O_WRONLY)
+            close_mock.assert_called_once_with(17)
 
-    def test_zero_swap_capacity_has_zero_usage_and_null_utilization(self):
-        meminfo = dict(self.meminfo, SwapTotal=0, SwapFree=0)
-        with patch.object(memory, '_read_meminfo', return_value=meminfo), \
-             patch.object(memory, '_read_pressure', side_effect=OSError), \
-             patch.object(memory, '_collect_zram', return_value={}):
-            result = memory.collect_dynamic({})
-        self.assertEqual(result['memory.swap.used_mib']['value'], 0.0)
-        self.assertEqual(result['memory.swap.free_mib']['value'], 0.0)
-        self.assertIsNone(result['memory.swap.utilization_pct']['value'])
+    def test_umc_decoder_omits_channel_when_required_register_fails(self):
+        def read(address):
+            if address == 0x50DF0:
+                return 0
+            raise OSError("denied")
+        self.assertEqual(MODULE.read_raphael_umc(read), [])
 
-    def test_dynamic_registry_accepts_declared_zram_metrics_and_rejects_unknown_ids(self):
-        cache = {'metrics': {}}
-        result = {
-            'memory.ram.used_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.available_mib': {'value': 2.0, 'unit': 'MiB'},
-            'memory.ram.utilization_pct': {'value': 33.3, 'unit': '%'},
-            'memory.ram.free_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.cached_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.buffers_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.shared_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_reclaimable_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_unreclaimable_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.active_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.inactive_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.dirty_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.writeback_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.total_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.used_mib': {'value': 0.0, 'unit': 'MiB'},
-            'memory.swap.free_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.utilization_pct': {'value': 0.0, 'unit': '%'},
-            'memory.zram.zram0.compression_ratio': {'value': 2.0, 'unit': 'ratio'},
-        }
-        commit_job(cache, 'memory_dynamic', 'memory.collect_dynamic', result, 1, 2, 5000)
-        self.assertEqual(cache['metrics']['memory.zram.zram0.compression_ratio']['value'], 2.0)
-        result['memory.zram.zram0.unexpected_metric'] = {'value': 1, 'unit': 'MiB'}
-        with self.assertRaisesRegex(ValueError, 'unregistered metric ID'):
-            commit_job(cache, 'memory_dynamic', 'memory.collect_dynamic', result, 2, 3, 5000)
-
-    def test_failed_dynamic_collection_retains_optional_metrics_as_stale(self):
-        cache = {'metrics': {
-            'memory.zram.zram0.compression_ratio': {
-                'value': 2.0, 'unit': 'ratio', 'source': 'memory_dynamic', 'stale': False
-            }
-        }}
-        from telemetry import fail_job
-        fail_job(cache, 'memory_dynamic', 'memory.collect_dynamic', 'read failed', 123.0)
-        record = cache['metrics']['memory.zram.zram0.compression_ratio']
-        self.assertEqual(record['value'], 2.0)
-        self.assertTrue(record['stale'])
-        self.assertEqual(record['error'], 'read failed')
-
-    def test_disappeared_dynamic_device_metrics_are_removed_after_success(self):
-        cache = {'metrics': {
-            'memory.zram.zram0.compression_ratio': {
-                'value': 2.0, 'unit': 'ratio', 'source': 'memory_dynamic'
-            }
-        }}
-        result = {
-            'memory.ram.used_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.available_mib': {'value': 2.0, 'unit': 'MiB'},
-            'memory.ram.utilization_pct': {'value': 33.3, 'unit': '%'},
-            'memory.ram.free_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.cached_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.buffers_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.shared_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_reclaimable_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.slab_unreclaimable_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.active_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.inactive_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.dirty_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.ram.writeback_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.total_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.used_mib': {'value': 0.0, 'unit': 'MiB'},
-            'memory.swap.free_mib': {'value': 1.0, 'unit': 'MiB'},
-            'memory.swap.utilization_pct': {'value': 0.0, 'unit': '%'},
-        }
-        commit_job(cache, 'memory_dynamic', 'memory.collect_dynamic', result, 1, 2, 5000)
-        self.assertNotIn('memory.zram.zram0.compression_ratio', cache['metrics'])
+    def test_memory_usage_collection_exports_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            (proc / "pressure").mkdir(parents=True)
+            (proc / "meminfo").write_text("MemTotal: 100 kB\nMemFree: 25 kB\nMemAvailable: 50 kB\n")
+            collector = MODULE.MemoryCollector(root / "sys", proc, root / "dev")
+            try:
+                records = collector.collect_metric({
+                    "name": "memory_usage", "fields": {"total_bytes": "MemTotal", "free_bytes": "MemFree", "available_bytes": "MemAvailable"}
+                })
+                self.assertEqual(records[0][1], {
+                    "total_bytes": 102400,
+                    "free_bytes": 25600,
+                    "available_bytes": 51200,
+                    "usage_bytes": 51200,
+                })
+            finally:
+                collector.close()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
