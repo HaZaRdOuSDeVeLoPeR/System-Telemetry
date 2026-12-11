@@ -61,9 +61,8 @@ class DiagnosticsTests(unittest.TestCase):
                 diagnostics = json.loads((root / "run/diagnostics.json").read_text())
                 self.assertEqual(diagnostics["jobs"]["cpu.identity"]["success_total"], 1)
                 device_cache = json.loads((root / "run/cpu-telemetry.json").read_text())
-                self.assertEqual(device_cache["jobs"]["identity"]["status"], "success")
-                self.assertNotIn("duration_ms", device_cache["jobs"]["identity"])
-                self.assertNotIn("metrics", device_cache["jobs"]["identity"])
+                self.assertNotIn("jobs", device_cache)
+                self.assertTrue(all(not record["stale"] for record in device_cache["metrics"].values()))
             finally:
                 scheduler.executor.shutdown()
 
@@ -77,8 +76,8 @@ class DiagnosticsTests(unittest.TestCase):
                 scheduler._completed()
                 self.assertFalse((root / "run/diagnostics.json").exists())
                 device_cache = json.loads((root / "run/cpu-telemetry.json").read_text())
-                self.assertNotIn("duration_ms", device_cache["jobs"]["identity"])
-                self.assertNotIn("metrics", device_cache["jobs"]["identity"])
+                self.assertNotIn("jobs", device_cache)
+                self.assertTrue(all(not record["stale"] for record in device_cache["metrics"].values()))
             finally:
                 scheduler.executor.shutdown()
 
@@ -104,12 +103,10 @@ class DiagnosticsTests(unittest.TestCase):
                 }},
             }))
             cache = CacheManager(root)
-            cache.publish_job_status("cpu", "usage", "running")
+            cache.publish("cpu", {"cpu.usage_total": Metric(10.0, "%", "procfs")}, job="usage")
             data = json.loads((root / "cpu-telemetry.json").read_text())
-            self.assertEqual(data["jobs"]["usage"]["status"], "running")
-            self.assertNotIn("duration_ms", data["jobs"]["usage"])
-            self.assertNotIn("metrics", data["jobs"]["usage"])
-            self.assertNotIn("missed_deadlines", data["jobs"]["usage"])
+            self.assertNotIn("jobs", data)
+            self.assertFalse(data["metrics"]["cpu.usage_total"]["stale"])
 
 
 if __name__ == "__main__":

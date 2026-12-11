@@ -18,6 +18,7 @@ class CacheManager:
         self._documents: dict[str, dict[str, Any]] = {}
         self._batch_depth = 0
         self._dirty_devices: set[str] = set()
+        self._migration_dirty: set[str] = set()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o755)
 
     @contextmanager
@@ -41,57 +42,77 @@ class CacheManager:
                 existing = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(existing, dict) or existing.get("schema_version") != 1 or not isinstance(existing.get("metrics"), dict):
                     raise ValueError("invalid cache schema")
-                # Detailed execution profiling belongs in diagnostics.json,
-                # never in the per-device telemetry document.
-                existing_jobs = existing.get("jobs", {})
-                if isinstance(existing_jobs, dict):
-                    for job_record in existing_jobs.values():
-                        if isinstance(job_record, dict):
-                            for field in ("duration_ms", "metrics", "missed_deadlines"):
-                                job_record.pop(field, None)
+                # Job execution state is not part of the telemetry contract.
+                # Values loaded from a previous service lifetime are stale until
+                # their owning job successfully refreshes them.
+                migrated = existing.pop("jobs", None) is not None
+                for record in existing["metrics"].values():
+                    if not isinstance(record, dict):
+                        continue
+                    for obsolete_field in ("status", "error", "last_attempt_at"):
+                        if obsolete_field in record:
+                            record.pop(obsolete_field)
+                            migrated = True
+                    if record.get("stale") is not True:
+                        record["stale"] = True
+                        migrated = True
                 self._documents[device] = existing
+                if migrated:
+                    self._migration_dirty.add(device)
             except (OSError, ValueError, TypeError):
                 self._documents[device] = {"schema_version": 1, "device": device, "updated_at": None, "metrics": {}}
         return self._documents[device]
 
-    def publish(self, device: str, values: dict[str, Metric], collected_at: float | None = None) -> None:
+    def publish(
+        self,
+        device: str,
+        values: dict[str, Metric],
+        collected_at: float | None = None,
+        job: str | None = None,
+    ) -> None:
         timestamp = time.time() if collected_at is None else collected_at
         with self._lock:
             document = self._document(device)
             for name, metric in values.items():
                 if not name.startswith(device + "."):
                     raise ValueError(f"metric {name!r} is outside device namespace {device!r}")
-                document["metrics"][name] = {
-                    "value": metric.value, "unit": metric.unit,
-                    "source": metric.source, "collected_at": timestamp,
-                    "status": "ok", "error": None,
+                record = {
+                    "value": metric.value,
+                    "unit": metric.unit,
+                    "source": metric.source,
+                    "collected_at": timestamp,
+                    "stale": False,
                 }
+                if job is not None:
+                    record["job"] = job
+                document["metrics"][name] = record
             document["updated_at"] = timestamp
+            self._migration_dirty.discard(device)
             self._write(device, document)
 
-    def publish_failure(self, device: str, metric_names: list[str], message: str) -> None:
+    def publish_failure(self, device: str, job: str) -> None:
+        """Mark the last-known metrics from a failed job stale.
+
+        The metric value and its successful collection timestamp are retained.
+        Metrics without a known owner are left untouched; cache migration marks
+        pre-ownership records stale conservatively.
+        """
         with self._lock:
             document = self._document(device)
-            timestamp = time.time()
-            for name in metric_names:
-                if not name.startswith(device + "."):
+            changed = device in self._migration_dirty
+            for record in document["metrics"].values():
+                if not isinstance(record, dict) or record.get("job") != job:
                     continue
-                record = document["metrics"].setdefault(name, {"value": None, "unit": "", "source": "", "collected_at": None})
-                record["status"] = "error"
-                record["last_attempt_at"] = timestamp
-                record["error"] = message[:1000]
-            document["updated_at"] = timestamp
-            self._write(device, document)
-
-    def publish_job_status(self, device: str, job: str, status: str, **details: Any) -> None:
-        with self._lock:
-            document = self._document(device)
-            jobs = document.setdefault("jobs", {})
-            jobs[job] = {"status": status, "updated_at": time.time(), **details}
-            document["updated_at"] = time.time()
-            self._write(device, document)
+                if record.get("stale") is not True:
+                    record["stale"] = True
+                    changed = True
+            if changed:
+                document["updated_at"] = time.time()
+                self._migration_dirty.discard(device)
+                self._write(device, document)
 
     def _write(self, device: str, document: dict[str, Any]) -> None:
+        self._migration_dirty.discard(device)
         if self._batch_depth:
             self._dirty_devices.add(device)
             return

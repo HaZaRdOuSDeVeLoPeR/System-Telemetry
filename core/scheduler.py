@@ -61,7 +61,6 @@ class Scheduler:
         if next_deadline <= now:
             missed = int((now - next_deadline) // interval) + 1
             next_deadline += missed * interval
-            self.cache.publish_job_status(job.device, job.name, "scheduled")
             if self.diagnostics is not None:
                 self.diagnostics.record(job.device, job.name, "skipped_deadline", missed_deadlines=missed)
         self.deadlines[key] = next_deadline
@@ -85,15 +84,14 @@ class Scheduler:
                         raise ValueError(f"collector emitted metric outside {job.device} namespace: {name}")
                     if not isinstance(metric, Metric):
                         raise TypeError(f"collector returned invalid metric record for {name}")
-                self.cache.publish(job.device, result)
-                self.cache.publish_job_status(job.device, job.name, "success")
+                self.cache.publish(job.device, result, job=job.name)
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, "success", duration_ms=round((time.monotonic()-running.started)*1000, 3), metrics=len(result))
             except Exception as exc:
                 timed_out = isinstance(exc, TimeoutError)
                 status = "timeout" if timed_out else "error"
                 LOG.warning("job %s.%s %s: %s", job.device, job.name, status, exc)
-                self.cache.publish_job_status(job.device, job.name, status, **({"timeout_ms": job.timeout_ms} if timed_out else {"error": str(exc)[:1000]}))
+                self.cache.publish_failure(job.device, job.name)
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, status, duration_ms=round((time.monotonic()-running.started)*1000, 3), error=None if timed_out else str(exc)[:1000])
 
@@ -104,27 +102,24 @@ class Scheduler:
             key = (job.device, job.name)
             if key in self.running:
                 self._advance_deadline(key, job, now)
-                self.cache.publish_job_status(job.device, job.name, "skipped_overlap")
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, "skipped_overlap")
                 continue
             if len(self.running) >= self.max_outstanding:
                 self._advance_deadline(key, job, now)
-                self.cache.publish_job_status(job.device, job.name, "skipped_capacity")
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, "skipped_capacity")
                 continue
             try:
                 future = self.executor.submit(job, self._settings(job))
             except Exception as exc:
-                self.cache.publish_job_status(job.device, job.name, "error", error=str(exc)[:1000])
+                self.cache.publish_failure(job.device, job.name)
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, "error", error=str(exc)[:1000])
                 self._advance_deadline(key, job, now)
                 continue
             self.running[key] = RunningJob(job, future, now)
             future.add_done_callback(lambda _future: self._notify())
-            self.cache.publish_job_status(job.device, job.name, "running")
             self._advance_deadline(key, job, now)
 
     def _notify(self) -> None:
@@ -141,7 +136,7 @@ class Scheduler:
                     for running in self.running.values():
                         if not running.timed_out and (now - running.started) * 1000 > running.spec.timeout_ms:
                             running.timed_out = True
-                            self.cache.publish_job_status(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
+                            self.cache.publish_failure(running.spec.device, running.spec.name)
                             if self.diagnostics is not None:
                                 self.diagnostics.record(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
                     self._schedule_due(now)

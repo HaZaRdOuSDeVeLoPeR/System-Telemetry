@@ -38,13 +38,13 @@ An execution value of `default` uses the global default, then the global `execut
 
 ## 4. Metric and cache model
 
-Metric names use a hierarchical `device.*` namespace. A metric record contains `value`, `unit`, `source`, `collected_at`, `status`, and `error`. Device caches are independent:
+Metric names use a hierarchical `device.*` namespace. A metric record contains `value`, `unit`, `source`, `collected_at`, and `stale`. The `job` field identifies the job that most recently published the metric so a failed collection can mark only that job's last-known metrics stale. A successful collection updates `collected_at` and clears `stale`; a failed collection preserves the last value and timestamp and sets `stale: true`. Job execution status is not persisted in device caches; optional diagnostics remain separate. Values loaded from a previous service lifetime are treated as stale until successfully refreshed. Device caches are independent:
 
 - `/run/system-telemetry/cpu-telemetry.json`
 - `/run/system-telemetry/memory-telemetry.json`
 - `/run/system-telemetry/disk-telemetry.json`
 
-The scheduler is the only cache writer. `CacheManager` serializes each device document to a uniquely named temporary file in the same directory, flushes the userspace stream, applies the target mode, and calls `os.replace()`. The rename is atomic because the temporary and destination files share a filesystem. `fsync()` is intentionally omitted: this guarantees atomic visibility, not persistence through sudden power loss. A failed collection updates job status but does not erase the last successful metric value.
+The scheduler is the only cache writer. `CacheManager` serializes each device document to a uniquely named temporary file in the same directory, flushes the userspace stream, applies the target mode, and calls `os.replace()`. The rename is atomic because the temporary and destination files share a filesystem. `fsync()` is intentionally omitted: this guarantees atomic visibility, not persistence through sudden power loss. A failed collection marks the affected metrics stale but does not erase the last successful metric value or its collection timestamp.
 
 ## 5. Collection source policy
 
