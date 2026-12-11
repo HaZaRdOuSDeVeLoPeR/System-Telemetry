@@ -19,8 +19,9 @@ Source selection is an implementation-time research workflow, not a runtime fall
 | Memory | DIMM temperature | SPD device hwmon sysfs | Temperature associated with each discovered SPD device. |
 | Memory | DRAM rail voltage | hwmon sysfs | NCT6687 DRAM rail sensor, scaled to volts. |
 | Memory | DRAM bandwidth | AMD UMC `perf_event_open` | Read/write UMC counters, PMU format descriptors and multiplex scaling; aggregated across accessible channels. |
-| Memory | Memory-controller timings | read-only `ryzen_smu` SMN ioctl | Raphael UMC timing/register decoding; unsupported generations or unavailable registers are omitted. |
-| Memory | Controller clocks/rails | read-only ryzen_smu PM-table sysfs | Version- and size-checked PM table fields for supported Raphael layouts. |
+| Memory | Memory-controller timings | `ryzen_smu_drv` SMN sysfs mailbox (`smn` attribute) | Userspace writes the register address request and reads the returned value; the transaction reads SMN registers without modifying them. Raphael UMC timing/register decoding; unsupported generations or unavailable registers are omitted. Collected by the hourly controller job. |
+| Memory | PM-table metadata | ryzen_smu PM-table version/size sysfs attributes | Version and table-size metadata; collected with the full PM-table snapshot by the hourly controller job. |
+| Memory | Controller clocks/rails | read-only ryzen_smu PM-table sysfs | Version- and size-checked PM-table values; the hourly controller snapshot includes all supported fields, while the six configured voltage/clock fields are independently refreshed every three seconds. |
 | Disk | Controller/namespace inventory | NVMe and block sysfs | Controller identity, namespace capacity, logical/physical block sizes and queue geometry. |
 | Disk | I/O counters and throughput | block sysfs `stat` | Read/write/merge/discard/flush counters, cumulative bytes, time counters, rates and utilization. |
 | Disk | Temperature | NVMe-associated hwmon sysfs | Associate hwmon devices with controllers using resolved sysfs ancestry. |

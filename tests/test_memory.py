@@ -25,7 +25,7 @@ class MemoryCollectorTests(unittest.TestCase):
             first.mkdir(parents=True)
             (first / "eeprom").write_bytes(bytes(1024))
             (first / "name").write_text("spd5118")
-            collector = MODULE.MemoryCollector(root, root / "proc", root / "dev")
+            collector = MODULE.MemoryCollector(root, root / "proc")
             second = bus / "6-0052"
 
             try:
@@ -153,27 +153,33 @@ class MemoryCollectorTests(unittest.TestCase):
         self.assertAlmostEqual(test_bandwidth, 0.256)
         self.assertIsNone(MODULE.calculate_counter_bandwidth(None, current, 1.0))
 
-    def test_smu_transport_opens_read_only_and_uses_smn_read_ioctl(self):
-        from unittest.mock import patch
-        with patch.object(MODULE.os, "open", return_value=17) as open_mock, \
+    def test_smu_transport_uses_separate_sysfs_write_and_read_opens(self):
+        from unittest.mock import call, patch
+        smn_attribute = Path("/sys/kernel/ryzen_smu_drv/smn")
+        with patch.object(MODULE.os, "open", side_effect=[17, 18]) as open_mock, \
              patch.object(MODULE.os, "close") as close_mock, \
-             patch.object(MODULE.fcntl, "ioctl") as ioctl_mock:
-            def ioctl_side_effect(fd, request, transaction, mutate):
-                self.assertEqual(fd, 17)
-                self.assertEqual(request, MODULE.SMU_IOCTL_TRANSACTION)
-                self.assertTrue(mutate)
-                kind, address, _status, *_ = MODULE.SMU_TRANSACTION.unpack(transaction)
-                self.assertEqual((kind, address), (MODULE.SMU_KIND_SMN_READ, 0x50204))
-                transaction[8:12] = (0x01).to_bytes(4, "little")
-                transaction[12:16] = (0x12345678).to_bytes(4, "little")
-                return 0
-            ioctl_mock.side_effect = ioctl_side_effect
-            with MODULE.ReadOnlyRyzenSMU(Path("/dev/ryzen_smu")) as smu:
+             patch.object(MODULE.os, "write", return_value=4) as write_mock, \
+             patch.object(MODULE.os, "read", return_value=bytes.fromhex("78563412")) as read_mock:
+            with MODULE.ReadOnlyRyzenSMU(smn_attribute) as smu:
                 self.assertEqual(smu.read_smn(0x50204), 0x12345678)
-            open_mock.assert_called_once()
-            self.assertEqual(open_mock.call_args.args[1] & MODULE.os.O_ACCMODE, MODULE.os.O_RDONLY)
-            self.assertFalse(open_mock.call_args.args[1] & MODULE.os.O_WRONLY)
-            close_mock.assert_called_once_with(17)
+            self.assertEqual(open_mock.call_args_list, [
+                call(smn_attribute, MODULE.os.O_WRONLY | MODULE.os.O_CLOEXEC),
+                call(smn_attribute, MODULE.os.O_RDONLY | MODULE.os.O_CLOEXEC),
+            ])
+            write_mock.assert_called_once_with(17, bytes.fromhex("04020500"))
+            read_mock.assert_called_once_with(18, 4)
+            self.assertEqual(close_mock.call_args_list, [call(17), call(18)])
+
+    def test_smu_transport_rejects_short_sysfs_response(self):
+        from unittest.mock import patch
+        with patch.object(MODULE.os, "open", return_value=17), \
+             patch.object(MODULE.os, "close"), \
+             patch.object(MODULE.os, "lseek"), \
+             patch.object(MODULE.os, "write", return_value=4), \
+             patch.object(MODULE.os, "read", return_value=b"\x01\x02"):
+            with MODULE.ReadOnlyRyzenSMU(Path("/sys/kernel/ryzen_smu_drv/smn")) as smu:
+                with self.assertRaises(OSError):
+                    smu.read_smn(0x50204)
 
     def test_umc_decoder_omits_channel_when_required_register_fails(self):
         def read(address):
@@ -182,13 +188,103 @@ class MemoryCollectorTests(unittest.TestCase):
             raise OSError("denied")
         self.assertEqual(MODULE.read_raphael_umc(read), [])
 
+    def _write_pm_table_fixture(self, root: Path, *, include_table: bool = True) -> Path:
+        driver = root / "kernel/ryzen_smu_drv"
+        driver.mkdir(parents=True)
+        (driver / "pm_table_version").write_bytes(MODULE.RAPHAEL_PM_TABLE_VERSION.to_bytes(4, "little"))
+        (driver / "pm_table_size").write_bytes(MODULE.RAPHAEL_PM_TABLE_MIN_SIZE.to_bytes(8, "little"))
+        if include_table:
+            table = bytearray(MODULE.RAPHAEL_PM_TABLE_MIN_SIZE)
+            values = {
+                "vddcr_soc_v": (0x0D0, 1.25),
+                "vddcr_misc_v": (0x0E4, 1.09),
+                "fclk_mhz": (0x118, 2133.0),
+                "uclk_mhz": (0x128, 3000.0),
+                "mclk_mhz": (0x138, 3000.0),
+                "cldo_vddp_v": (0x430, 1.10),
+            }
+            for offset, value in values.values():
+                MODULE.struct.pack_into("<f", table, offset, value)
+            (driver / "pm_table").write_bytes(table)
+        return driver
+
+    def test_pm_table_metadata_does_not_read_full_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = self._write_pm_table_fixture(root, include_table=False)
+            collector = MODULE.MemoryCollector(root, root / "proc")
+            try:
+                fields = collector.pm_table_fields({"pm_table_version", "pm_table_size_bytes"})
+                self.assertEqual(fields, {
+                    "pm_table_version": MODULE.RAPHAEL_PM_TABLE_VERSION,
+                    "pm_table_size_bytes": MODULE.RAPHAEL_PM_TABLE_MIN_SIZE,
+                })
+                self.assertFalse((driver / "pm_table").exists())
+            finally:
+                collector.close()
+
+    def test_pm_table_dynamic_job_returns_only_configured_clock_and_voltage_fields(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_pm_table_fixture(root)
+            collector = MODULE.MemoryCollector(root, root / "proc")
+            try:
+                with patch.object(MODULE, "ReadOnlyRyzenSMU") as smu_mock:
+                    records = collector.collect_metric({
+                        "name": "memory_controller_clocks",
+                        "source": "ryzen_smu-pm-table",
+                        "fields": ["vddcr_soc_v", "fclk_mhz", "mclk_mhz"],
+                    })
+                smu_mock.assert_not_called()
+                self.assertEqual(len(records), 1)
+                measurement, fields, tags = records[0]
+                self.assertEqual(measurement, "memory_controller_clocks")
+                self.assertIsNone(tags)
+                self.assertEqual(set(fields), {"vddcr_soc_v", "fclk_mhz", "mclk_mhz"})
+                self.assertAlmostEqual(fields["vddcr_soc_v"], 1.25, places=5)
+                self.assertAlmostEqual(fields["fclk_mhz"], 2133.0, places=3)
+                self.assertAlmostEqual(fields["mclk_mhz"], 3000.0, places=3)
+            finally:
+                collector.close()
+
+    def test_hourly_controller_job_keeps_full_umc_and_pm_table_snapshot(self):
+        from unittest.mock import MagicMock, patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = self._write_pm_table_fixture(root, include_table=True)
+            (driver / "codename").write_text("20")
+            (driver / "smn").touch()
+            collector = MODULE.MemoryCollector(root, root / "proc")
+            try:
+                smu = MagicMock()
+                with patch.object(MODULE, "ReadOnlyRyzenSMU") as smu_class, \
+                     patch.object(MODULE, "read_raphael_umc", return_value=[("memory_controller", {"tcl": 30}, {"channel": "0"})]):
+                    smu_class.return_value.__enter__.return_value = smu
+                    records = collector.collect_metric({"name": "memory_controller", "source": "ryzen_smu"})
+                smu_class.assert_called_once()
+                self.assertEqual(records[0], ("memory_controller", {"tcl": 30}, {"channel": "0"}))
+                self.assertEqual(records[1][0], "memory_controller_clocks")
+                fields = records[1][1]
+                self.assertEqual(fields["pm_table_version"], MODULE.RAPHAEL_PM_TABLE_VERSION)
+                self.assertEqual(fields["pm_table_size_bytes"], MODULE.RAPHAEL_PM_TABLE_MIN_SIZE)
+                self.assertEqual(fields["uclk_mhz"], 3000.0)
+                self.assertEqual(fields["mclk_mhz"], 3000.0)
+                self.assertEqual(fields["fclk_mhz"], 2133.0)
+                self.assertAlmostEqual(fields["vddcr_soc_v"], 1.25, places=5)
+                self.assertAlmostEqual(fields["vddcr_misc_v"], 1.09, places=5)
+                self.assertAlmostEqual(fields["cldo_vddp_v"], 1.10, places=5)
+                self.assertIsNone(records[1][2])
+            finally:
+                collector.close()
+
     def test_memory_usage_collection_exports_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             proc = root / "proc"
             (proc / "pressure").mkdir(parents=True)
             (proc / "meminfo").write_text("MemTotal: 100 kB\nMemFree: 25 kB\nMemAvailable: 50 kB\n")
-            collector = MODULE.MemoryCollector(root / "sys", proc, root / "dev")
+            collector = MODULE.MemoryCollector(root / "sys", proc)
             try:
                 records = collector.collect_metric({
                     "name": "memory_usage", "fields": {"total_bytes": "MemTotal", "free_bytes": "MemFree", "available_bytes": "MemAvailable"}

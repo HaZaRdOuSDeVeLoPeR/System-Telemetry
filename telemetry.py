@@ -23,7 +23,10 @@ def main() -> int:
         return 0
     if args.check_config:
         _, jobs = load_configuration(args.config_dir)
-        print(f"Configuration valid: {len(jobs)} enabled jobs")
+        from core.registry import get_collector
+        for job in jobs:
+            get_collector(job.collector)
+        print(f"Configuration valid: {len(jobs)} enabled jobs; all collectors registered")
         return 0
     return run_service(ROOT, args.config_dir)
 

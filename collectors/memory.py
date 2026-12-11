@@ -1,7 +1,6 @@
 from __future__ import annotations
 import ctypes
 import errno
-import fcntl
 import math
 import os
 import struct
@@ -16,9 +15,6 @@ from core.hwmon import HwmonReader, read_text
 from core.discovery import PathDiscoveryCache
 from core.metrics import _slug, _unit, _metric
 
-SMU_IOCTL_TRANSACTION = 0xC024B700
-SMU_KIND_SMN_READ = 3
-SMU_TRANSACTION = struct.Struct("=9I")
 RAPHAEL_PM_TABLE_VERSION = 0x00540104
 RAPHAEL_PM_TABLE_MIN_SIZE = 0x6A8
 PERF_EVENT_READ_FORMAT = (1 << 0) | (1 << 1)
@@ -338,37 +334,47 @@ def calculate_counter_bandwidth(
     return scaled_count * transaction_bytes / elapsed_seconds / 1_000_000_000.0
 
 class ReadOnlyRyzenSMU:
-    def __init__(self, device: Path):
-        self.device = device
-        self.fd: int | None = None
+    """Read SMN registers through the driver's binary sysfs interface.
+
+    Match the driver's documented userspace protocol: open/write/close the
+    32-bit address request, then independently open/read/close the 32-bit
+    result. A single process-wide lock protects the driver's global result
+    slot from concurrent transactions issued by this process.
+    """
+
+    _transaction_lock = threading.Lock()
+
+    def __init__(self, smn_attribute: Path):
+        self.smn_attribute = smn_attribute
 
     def __enter__(self) -> "ReadOnlyRyzenSMU":
-        self.fd = os.open(self.device, os.O_RDONLY | os.O_CLOEXEC)
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+        return None
 
     def read_smn(self, address: int) -> int:
-        if self.fd is None:
-            raise RuntimeError("SMU device is not open")
-        transaction = bytearray(
-            SMU_TRANSACTION.pack(
-                SMU_KIND_SMN_READ, address, 0, 0, 0, 0, 0, 0, 0
-            )
-        )
-        fcntl.ioctl(self.fd, SMU_IOCTL_TRANSACTION, transaction, True)
-        _kind, _selector, status, value, *_rest = SMU_TRANSACTION.unpack(transaction)
-        if status != 0x01:
-            raise OSError(
-                status,
-                f"SMN read failed at 0x{address:08X} "
-                f"(driver status 0x{status:02X})",
-            )
+        request = struct.pack("<I", address)
+        with self._transaction_lock:
+            write_fd = os.open(self.smn_attribute, os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                written = os.write(write_fd, request)
+                if written != len(request):
+                    raise OSError(errno.EIO, f"short SMN address write at 0x{address:08X}")
+            finally:
+                os.close(write_fd)
+
+            read_fd = os.open(self.smn_attribute, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                response = os.read(read_fd, 4)
+                if len(response) != 4:
+                    raise OSError(errno.EIO, f"short SMN response at 0x{address:08X}")
+            finally:
+                os.close(read_fd)
+
+        value = struct.unpack("<I", response)[0]
         if value == 0xFFFFFFFF:
-            raise OSError(f"invalid SMN value at 0x{address:08X}")
+            raise OSError(errno.EIO, f"invalid SMN value at 0x{address:08X}")
         return value
 
 class UMCBandwidthCounters:
@@ -513,10 +519,9 @@ class UMCBandwidthCounters:
             self.previous_at = None
 
 class MemoryCollector(HwmonReader):
-    def __init__(self, sys_root: Path, proc_root: Path, dev_root: Path):
+    def __init__(self, sys_root: Path, proc_root: Path):
         super().__init__(sys_root)
         self.proc_root = proc_root
-        self.dev_root = dev_root
         self.previous_vmstat: dict[str, int] = {}
         self.umc_bandwidth = UMCBandwidthCounters(sys_root)
         self.discovery_cache = PathDiscoveryCache()
@@ -586,25 +591,52 @@ class MemoryCollector(HwmonReader):
                 break
         return records
 
-    def pm_table_fields(self) -> dict[str, float | int]:
+    def pm_table_fields(self, requested_fields: list[str] | set[str] | None = None) -> dict[str, float | int]:
+        """Read selected PM-table fields, avoiding the table read for metadata-only jobs."""
+        metadata_fields = {"pm_table_version", "pm_table_size_bytes"}
+        dynamic_offsets = {
+            "vddcr_soc_v": 0x0D0,
+            "vddcr_misc_v": 0x0E4,
+            "fclk_mhz": 0x118,
+            "uclk_mhz": 0x128,
+            "mclk_mhz": 0x138,
+            "cldo_vddp_v": 0x430,
+        }
+        requested = None if requested_fields is None else set(requested_fields)
+        include_metadata = requested is None or bool(requested & metadata_fields)
+        selected_dynamic = (
+            set(dynamic_offsets)
+            if requested is None
+            else requested & dynamic_offsets.keys()
+        )
+        if not include_metadata and not selected_dynamic:
+            return {}
+
         driver = self.sys_root / "kernel/ryzen_smu_drv"
         try:
             version_raw = (driver / "pm_table_version").read_bytes()
             size_raw = (driver / "pm_table_size").read_bytes()
             version = int.from_bytes(version_raw[:4], "little")
             size = int.from_bytes(size_raw[:8], "little")
-            if version != RAPHAEL_PM_TABLE_VERSION or size < RAPHAEL_PM_TABLE_MIN_SIZE:
-                return {}
+        except (OSError, ValueError):
+            return {}
+        if version != RAPHAEL_PM_TABLE_VERSION or size < RAPHAEL_PM_TABLE_MIN_SIZE:
+            return {}
+
+        fields: dict[str, float | int] = {}
+        if include_metadata:
+            fields.update({"pm_table_version": version, "pm_table_size_bytes": size})
+        if not selected_dynamic:
+            return fields
+
+        try:
             table = (driver / "pm_table").read_bytes()
         except OSError:
-            return {}
+            return fields
         if len(table) < RAPHAEL_PM_TABLE_MIN_SIZE:
-            return {}
-        fields: dict[str, float | int] = {"pm_table_version": version, "pm_table_size_bytes": len(table)}
-        for name, offset in (("vddcr_soc_v", 0x0D0), ("vddcr_misc_v", 0x0E4),
-                             ("fclk_mhz", 0x118), ("uclk_mhz", 0x128),
-                             ("mclk_mhz", 0x138), ("cldo_vddp_v", 0x430)):
-            value = struct.unpack_from("<f", table, offset)[0]
+            return fields
+        for name in selected_dynamic:
+            value = struct.unpack_from("<f", table, dynamic_offsets[name])[0]
             if math.isfinite(value) and value > 0:
                 fields[name] = value
         return fields
@@ -645,18 +677,26 @@ class MemoryCollector(HwmonReader):
             return [(name, fields, None)] if fields else []
         if name == "memory_controller":
             output = []
-            device = self.dev_root / "ryzen_smu"
-            codename = read_text(self.sys_root / "kernel/ryzen_smu_drv/codename")
-            if device.exists() and codename == "20":  # Raphael; register/layout support is generation-specific.
+            driver = self.sys_root / "kernel/ryzen_smu_drv"
+            smn_attribute = driver / "smn"
+            codename = read_text(driver / "codename")
+            if smn_attribute.exists() and codename == "20":  # Raphael; register/layout support is generation-specific.
                 try:
-                    with ReadOnlyRyzenSMU(device) as smu:
+                    with ReadOnlyRyzenSMU(smn_attribute) as smu:
                         output.extend(read_raphael_umc(smu.read_smn))
                 except OSError:
                     pass
+            # Preserve the complete original controller snapshot. The separate
+            # voltage_clock job refreshes the six dynamic fields every 3 seconds;
+            # this hourly publication intentionally includes them as well.
             pm_fields = self.pm_table_fields()
             if pm_fields:
                 output.append(("memory_controller_clocks", pm_fields, None))
             return output
+        if name == "memory_controller_clocks":
+            # This separate job reads only the configured dynamic PM-table fields.
+            fields = self.pm_table_fields(metric.get("fields", []))
+            return [(name, fields, None)] if fields else []
         return []
 
     def close(self) -> None:
@@ -699,7 +739,7 @@ def _flatten_memory(records: list[tuple[str, dict[str, Any], dict[str, str] | No
         for field, value in fields.items(): _metric(result, f"memory.{group}.{field}", value, "procfs")
     return result
 
-_STATE: dict[tuple[str, str, str], MemoryCollector] = {}
+_STATE: dict[tuple[str, str], MemoryCollector] = {}
 _STATE_LOCK = threading.Lock()
 
 @register("memory.collect_metric")
@@ -709,12 +749,11 @@ def collect_memory_metric(settings: dict[str, Any]) -> dict[str, Metric]:
         raise ValueError("settings.metric must be an object")
     sys_root = Path(settings.get("sys_root", "/sys"))
     proc_root = Path(settings.get("proc_root", "/proc"))
-    dev_root = Path(settings.get("dev_root", "/dev"))
-    key = (str(sys_root), str(proc_root), str(dev_root))
+    key = (str(sys_root), str(proc_root))
     with _STATE_LOCK:
         collector = _STATE.get(key)
         if collector is None:
-            collector = _STATE[key] = MemoryCollector(sys_root, proc_root, dev_root)
+            collector = _STATE[key] = MemoryCollector(sys_root, proc_root)
         if metric.get("name") == "memory_bandwidth":
             event = int(metric.get("event", 0x0A))
             transaction_bytes = int(metric.get("transaction_bytes", 64))

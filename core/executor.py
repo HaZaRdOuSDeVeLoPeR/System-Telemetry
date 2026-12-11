@@ -4,6 +4,8 @@ import os
 import signal
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, Future
 from pathlib import Path
 from typing import Any
@@ -16,12 +18,29 @@ class ExecutionManager:
         self.threads = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="telemetry")
         self.processes = ThreadPoolExecutor(max_workers=max_subprocesses, thread_name_prefix="telemetry-process")
 
-    def submit(self, job: JobSpec, settings: dict[str, Any]) -> Future:
+    def submit(
+        self, job: JobSpec, settings: dict[str, Any],
+        on_start: Callable[[float], None] | None = None,
+    ) -> Future:
         if job.execution == "process":
-            return self.processes.submit(self._run_process, job, settings)
-        return self.threads.submit(get_collector(job.collector), settings)
+            return self.processes.submit(self._run_process, job, settings, on_start)
+        return self.threads.submit(self._run_thread, job, settings, on_start)
 
-    def _run_process(self, job: JobSpec, settings: dict[str, Any]) -> dict[str, Metric]:
+    @staticmethod
+    def _run_thread(
+        job: JobSpec, settings: dict[str, Any],
+        on_start: Callable[[float], None] | None,
+    ) -> dict[str, Metric]:
+        if on_start is not None:
+            on_start(time.monotonic())
+        return get_collector(job.collector)(settings)
+
+    def _run_process(
+        self, job: JobSpec, settings: dict[str, Any],
+        on_start: Callable[[float], None] | None = None,
+    ) -> dict[str, Metric]:
+        if on_start is not None:
+            on_start(time.monotonic())
         payload = json.dumps({"collector": job.collector, "settings": settings}, allow_nan=False)
         process = subprocess.Popen(
             [sys.executable, "-m", "core.process_worker"], cwd=self.root,

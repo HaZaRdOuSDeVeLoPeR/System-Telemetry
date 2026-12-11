@@ -21,3 +21,6 @@
 - Read NVMe SMART/Health data directly through the read-only admin ioctl, with no snapshot writer or secondary service.
 - Add globally configurable diagnostics, disabled by default and written separately to `diagnostics.json` when enabled.
 - Remove duplicate collection paths and retain one implementation per device; add regression tests against the migrated collection algorithms.
+- Read Raphael SMN registers through the documented sysfs mailbox protocol and separate the hourly full controller snapshot from the six three-second PM-table readings.
+- Measure job timeouts from actual worker start rather than executor submission, excluding queue wait time.
+- Validate collector registrations before installation and preserve the volatile runtime cache when the service is stopped or uninstalled.

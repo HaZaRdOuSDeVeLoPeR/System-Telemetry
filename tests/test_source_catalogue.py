@@ -10,19 +10,19 @@ class SourceCatalogueTests(unittest.TestCase):
     def test_job_intervals_match_the_original_metric_catalogue(self):
         expected = {
             "cpu": {
-                "identity": 600000, "topology": 600000, "cache": 600000,
-                "frequency_limits": 600000, "frequency": 500, "usage": 1000,
-                "temperature": 1000, "voltage": 2000, "sensor_status": 10000,
-                "energy": 1000,
+                "identity": 3600000, "topology": 3600000, "cache": 3600000,
+                "frequency_limits": 600000, "frequency": 1500, "usage": 1000,
+                "temperature": 2000, "voltage": 2000, "sensor_status": 300000,
+                "energy": 1500,
             },
             "memory": {
-                "usage": 1000, "swap": 2000, "vmstat": 1000, "pressure": 1000,
-                "static": 600000, "dimm_temperature": 2000, "voltage": 2000,
-                "bandwidth": 1000, "controller": 5000,
+                "usage": 2000, "swap": 2000, "vmstat": 4000, "pressure": 4000,
+                "static": 3600000, "dimm_temperature": 4000, "voltage": 3000,
+                "bandwidth": 2000, "controller": 3600000, "voltage_clock": 3000,
             },
             "disk": {
-                "controller_info": 600000, "namespace_info": 600000,
-                "temperature": 2000, "io": 1000, "smart": 5000,
+                "controller_info": 3600000, "namespace_info": 3600000,
+                "temperature": 2000, "io": 1500, "smart": 600000,
             },
         }
         for device, intervals in expected.items():
@@ -39,6 +39,15 @@ class SourceCatalogueTests(unittest.TestCase):
             {"chip": "k10temp", "label": "Tccd1", "field": "ccd1_c", "unit": "Cel"},
         ])
         self.assertEqual(metrics["cpu_sensor_status"]["chips"], ["k10temp", "nct6687"])
+        memory = json.loads((self.root / "memory.json").read_text())
+        jobs = {job["name"]: job for job in memory["jobs"]}
+        self.assertEqual(jobs["controller"]["settings"]["metric"]["source"], "ryzen_smu")
+        self.assertEqual(jobs["controller"]["interval_ms"], 3600000)
+        self.assertEqual(jobs["voltage_clock"]["settings"]["metric"]["name"], "memory_controller_clocks")
+        self.assertEqual(jobs["voltage_clock"]["settings"]["metric"]["fields"], [
+            "vddcr_soc_v", "vddcr_misc_v", "fclk_mhz", "uclk_mhz", "mclk_mhz", "cldo_vddp_v",
+        ])
+        self.assertEqual(jobs["voltage_clock"]["interval_ms"], 3000)
 
 
 if __name__ == "__main__":

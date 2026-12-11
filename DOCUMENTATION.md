@@ -28,7 +28,7 @@ Every enabled job has an independent monotonic deadline. Jobs are initially due 
 
 The global `max_workers` setting controls the one thread pool. `max_pending_tasks` bounds additional outstanding work beyond the worker count. `max_subprocesses` controls the separate process supervisor. `execution_overrides` can select `thread` or `process` for a named `device.job` without adding per-device worker pools.
 
-Python cannot safely terminate a running thread. A thread job's timeout is therefore a watchdog threshold: the result is discarded and the job is reported as timed out once the thread eventually returns. Use process execution for work that requires enforceable termination. Process-mode jobs are launched in their own process group and killed on timeout.
+Python cannot safely terminate a running thread. A thread job's timeout is therefore a watchdog threshold measured from when its worker begins executing, not while it waits in the executor queue. Once exceeded, the scheduler marks that job's last-known metrics stale and discards its eventual result; the thread itself continues running until it returns. Use process execution for work that requires enforceable termination. Process-mode jobs are launched in their own process group and killed on timeout.
 
 ## 3. Configuration
 
@@ -68,7 +68,8 @@ Source selection is an implementation-time research workflow, not a runtime fall
 - DDR5/LPDDR5 SPD identity, capacity, ranks, bank groups, manufacturer/part number and CRC validation.
 - DIMM temperatures and DRAM rail voltage.
 - AMD UMC read/write bandwidth using `perf_event_open` counters.
-- Raphael UMC timings through read-only ryzen_smu SMN ioctls and PM-table clock/rail values where supported.
+- Raphael UMC timings through the `ryzen_smu_drv` SMN sysfs mailbox: userspace writes a register address request and reads the returned value; the operation reads SMN registers without modifying them. PM-table version/size metadata is collected by the same hourly job.
+- Six dynamic PM-table voltage/clock readings (`vddcr_soc_v`, `vddcr_misc_v`, `fclk_mhz`, `uclk_mhz`, `mclk_mhz`, `cldo_vddp_v`) collected independently every three seconds where supported.
 
 ### Disk
 
@@ -81,9 +82,9 @@ The public device namespace is `disk.*`, not `nvme.*`. The current disk implemen
 
 ## 7. Installation and service
 
-`install.sh` installs the program under `/usr/lib/system-telemetry`, installs initial configuration under `/etc/system-telemetry` without overwriting existing device configuration, installs one systemd unit, and enables the service. The service creates `/run/system-telemetry` through `RuntimeDirectory` and starts at boot. The installer replaces the installed program and configuration tree. Back up `/etc/system-telemetry` before upgrading if you have customized job settings; restore or merge those settings into the new device configuration files after installation.
+`install.sh` installs the program under `/usr/lib/system-telemetry`, replaces the configuration tree under `/etc/system-telemetry`, installs one systemd unit, and enables the service. The service creates `/run/system-telemetry` through `RuntimeDirectory` and starts at boot. The installer performs a clean replacement of the installed program and shipped configuration. Back up `/etc/system-telemetry` before upgrading if you have customized job settings; restore or merge those settings into the new device configuration files after installation.
 
-The service currently runs as root to support hardware interfaces. systemd filesystem protections are enabled, but the sandbox policy will need to be revisited as additional device interfaces are introduced. Do not assume the current `ReadOnlyPaths` policy is sufficient for every future collector.
+The service currently runs as root to support hardware interfaces. systemd filesystem protections are enabled, with a narrowly scoped writable exception for the SMN sysfs mailbox. `RuntimeDirectoryPreserve=yes` retains the cache when the service stops or is uninstalled, but `/run` is volatile and the cache is cleared at reboot. The sandbox policy will need to be revisited as additional device interfaces are introduced; do not assume the current `ReadOnlyPaths` policy is sufficient for every future collector.
 
 ## 8. Validation and limitations
 

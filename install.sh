@@ -38,6 +38,9 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemctl is required." >&2; exi
 for source in "${DEVICE_CONFIGS[@]}"; do
     "$PYTHON" -m json.tool "$source" >/dev/null
 done
+# Validate the actual configuration and import all built-in collectors before
+# stopping the current service or replacing its installation.
+"$PYTHON" "$ROOT/telemetry.py" --config-dir "$ROOT/config" --check-config
 
 # This is an intentional clean replacement: no old code or configuration is retained.
 if systemctl is-active --quiet system-telemetry.service; then

@@ -14,13 +14,15 @@ python telemetry.py --list-collectors
 sudo ./install.sh
 ```
 
+The installer performs a clean replacement of `/usr/lib/system-telemetry` and `/etc/system-telemetry`. Back up customized configuration before upgrading; the shipped device configuration files replace the existing set.
+
 The service runs as root because some hardware interfaces require elevated access. It publishes world-readable JSON snapshots under `/run/system-telemetry/`:
 
 - `cpu-telemetry.json`
 - `memory-telemetry.json`
 - `disk-telemetry.json`
 
-Each cache is replaced atomically. Consumers see either the previous complete JSON document or the new complete document, never a partially written file.
+Each cache is replaced atomically. Consumers see either the previous complete JSON document or the new complete document, never a partially written file. The full memory-controller snapshot, including UMC timings and PM-table values, is collected hourly; the six PM-table voltage/clock readings are also refreshed independently every three seconds.
 
 ## Configuration
 

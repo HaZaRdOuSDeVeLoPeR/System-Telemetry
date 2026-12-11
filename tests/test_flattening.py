@@ -49,7 +49,7 @@ class MetricFlatteningTests(unittest.TestCase):
         from collectors.disk import DiskCollector
         from pathlib import Path
         cpu = CPUCollector(Path("/sys"), Path("/proc"))
-        memory = MemoryCollector(Path("/sys"), Path("/proc"), Path("/dev"))
+        memory = MemoryCollector(Path("/sys"), Path("/proc"))
         disk = DiskCollector(Path("/sys"), Path("/proc"), Path("/dev"))
         try:
             for collector in (cpu, memory, disk):
@@ -62,7 +62,7 @@ class MetricFlatteningTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / "config/devices"
         expected = {
             "cpu": {"cpu_identity", "cpu_topology", "cpu_cache", "cpu_frequency_limits", "cpu_frequency", "cpu_usage", "cpu_temperature", "cpu_voltage", "cpu_sensor_status", "cpu_energy"},
-            "memory": {"memory_usage", "memory_swap", "memory_vmstat", "memory_pressure", "memory_static", "memory_dimm_temperature", "memory_voltage", "memory_bandwidth", "memory_controller"},
+            "memory": {"memory_usage", "memory_swap", "memory_vmstat", "memory_pressure", "memory_static", "memory_dimm_temperature", "memory_voltage", "memory_bandwidth", "memory_controller", "memory_controller_clocks"},
             "disk": {"nvme_controller_info", "nvme_namespace_info", "nvme_temperature", "nvme_io", "nvme_smart"},
         }
         for device, names in expected.items():

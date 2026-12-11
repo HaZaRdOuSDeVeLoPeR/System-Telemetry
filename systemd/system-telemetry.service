@@ -9,6 +9,7 @@ User=root
 Group=root
 RuntimeDirectory=system-telemetry
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/python3 /usr/lib/system-telemetry/telemetry.py --config-dir /etc/system-telemetry
 Restart=on-failure
 RestartSec=2
@@ -21,6 +22,8 @@ ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/run/system-telemetry
 ReadOnlyPaths=/sys /proc
+# The SMN sysfs mailbox accepts a 4-byte address request; keep all other sysfs paths read-only.
+ReadWritePaths=-/sys/kernel/ryzen_smu_drv/smn
 
 [Install]
 WantedBy=multi-user.target

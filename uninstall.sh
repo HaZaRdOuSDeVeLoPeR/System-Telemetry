@@ -5,8 +5,10 @@ systemctl disable --now system-telemetry.service 2>/dev/null || true
 rm -f /etc/systemd/system/system-telemetry.service
 systemctl daemon-reload
 rm -rf /usr/lib/system-telemetry
-# Configuration and runtime cache are intentionally preserved.
+# Configuration is preserved. RuntimeDirectoryPreserve=yes keeps the cache
+# for the remainder of this boot; /run is volatile and is cleared at reboot.
 echo "System-Telemetry service removed."
-echo "Configuration and runtime cache preserved."
+echo "Configuration preserved: /etc/system-telemetry"
+echo "Runtime cache retained for this boot: /run/system-telemetry"
 echo
 echo "To remove configuration files, run 'sudo rm -rf /etc/system-telemetry'"

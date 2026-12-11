@@ -32,8 +32,7 @@
             "committed_as_bytes": "Committed_AS",
             "commit_limit_bytes": "CommitLimit"
           }
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -53,8 +52,7 @@
             "free_bytes": "SwapFree",
             "cached_bytes": "SwapCached"
           }
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -83,8 +81,7 @@
             "compact_stall",
             "oom_kill"
           ]
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -99,8 +96,7 @@
           "name": "memory_pressure",
           "source": "procfs",
           "enabled": true
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -115,8 +111,7 @@
           "name": "memory_static",
           "source": "spd5118",
           "enabled": true
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -131,8 +126,7 @@
           "name": "memory_dimm_temperature",
           "source": "hwmon",
           "enabled": true
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -156,8 +150,7 @@
               "scale": 0.001
             }
           ]
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
@@ -174,15 +167,14 @@
           "enabled": true,
           "event": 10,
           "transaction_bytes": 64
-        },
-        "dev_root": "/dev"
+        }
       }
     },
     {
       "name": "controller",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 5000,
+      "interval_ms": 3600000,
       "timeout_ms": 5000,
       "priority": 60,
       "settings": {
@@ -190,8 +182,30 @@
           "name": "memory_controller",
           "source": "ryzen_smu",
           "enabled": true
-        },
-        "dev_root": "/dev"
+        }
+      }
+    },
+    {
+      "name": "voltage_clock",
+      "collector": "memory.collect_metric",
+      "enabled": true,
+      "interval_ms": 3000,
+      "timeout_ms": 5000,
+      "priority": 30,
+      "settings": {
+        "metric": {
+          "name": "memory_controller_clocks",
+          "source": "ryzen_smu-pm-table",
+          "enabled": true,
+          "fields": [
+            "vddcr_soc_v",
+            "vddcr_misc_v",
+            "fclk_mhz",
+            "uclk_mhz",
+            "mclk_mhz",
+            "cldo_vddp_v"
+          ]
+        }
       }
     }
   ]

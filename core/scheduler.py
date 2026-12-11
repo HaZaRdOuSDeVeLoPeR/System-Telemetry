@@ -19,8 +19,9 @@ LOG = logging.getLogger("system_telemetry")
 @dataclass
 class RunningJob:
     spec: JobSpec
-    future: Future
-    started: float
+    future: Future | None
+    submitted: float
+    started: float | None = None
     timed_out: bool = False
 
 class Scheduler:
@@ -67,7 +68,7 @@ class Scheduler:
 
     def _completed(self) -> None:
         for key, running in list(self.running.items()):
-            if not running.future.done():
+            if running.future is None or not running.future.done():
                 continue
             del self.running[key]
             job = running.spec
@@ -76,6 +77,7 @@ class Scheduler:
                 # Discard the eventual result without double-counting it as an error.
                 continue
             try:
+                assert running.future is not None
                 result = running.future.result()
                 if not isinstance(result, dict):
                     raise TypeError("collector must return a metric dictionary")
@@ -86,14 +88,35 @@ class Scheduler:
                         raise TypeError(f"collector returned invalid metric record for {name}")
                 self.cache.publish(job.device, result, job=job.name)
                 if self.diagnostics is not None:
-                    self.diagnostics.record(job.device, job.name, "success", duration_ms=round((time.monotonic()-running.started)*1000, 3), metrics=len(result))
+                    started = running.started if running.started is not None else running.submitted
+                    self.diagnostics.record(job.device, job.name, "success", duration_ms=round((time.monotonic()-started)*1000, 3), metrics=len(result))
             except Exception as exc:
                 timed_out = isinstance(exc, TimeoutError)
                 status = "timeout" if timed_out else "error"
                 LOG.warning("job %s.%s %s: %s", job.device, job.name, status, exc)
                 self.cache.publish_failure(job.device, job.name)
                 if self.diagnostics is not None:
-                    self.diagnostics.record(job.device, job.name, status, duration_ms=round((time.monotonic()-running.started)*1000, 3), error=None if timed_out else str(exc)[:1000])
+                    started = running.started if running.started is not None else running.submitted
+                    self.diagnostics.record(job.device, job.name, status, duration_ms=round((time.monotonic()-started)*1000, 3), error=None if timed_out else str(exc)[:1000])
+
+    def _check_timeouts(self, now: float) -> None:
+        """Apply execution timeouts only after a worker has actually started.
+
+        Futures may spend time queued in either executor. Queue delay is not
+        collector execution time and must not cause a job to time out before
+        its callable has begun.
+        """
+        for running in self.running.values():
+            if running.timed_out or running.started is None:
+                continue
+            if (now - running.started) * 1000 > running.spec.timeout_ms:
+                running.timed_out = True
+                self.cache.publish_failure(running.spec.device, running.spec.name)
+                if self.diagnostics is not None:
+                    self.diagnostics.record(
+                        running.spec.device, running.spec.name, "timeout",
+                        timeout_ms=running.spec.timeout_ms,
+                    )
 
     def _schedule_due(self, now: float) -> None:
         due = [job for job in self.jobs if self.deadlines[(job.device, job.name)] <= now]
@@ -110,15 +133,20 @@ class Scheduler:
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, "skipped_capacity")
                 continue
+            running = RunningJob(job, None, now)
             try:
-                future = self.executor.submit(job, self._settings(job))
+                future = self.executor.submit(
+                    job, self._settings(job),
+                    on_start=lambda started, state=running: setattr(state, "started", started),
+                )
             except Exception as exc:
                 self.cache.publish_failure(job.device, job.name)
                 if self.diagnostics is not None:
                     self.diagnostics.record(job.device, job.name, "error", error=str(exc)[:1000])
                 self._advance_deadline(key, job, now)
                 continue
-            self.running[key] = RunningJob(job, future, now)
+            running.future = future
+            self.running[key] = running
             future.add_done_callback(lambda _future: self._notify())
             self._advance_deadline(key, job, now)
 
@@ -133,12 +161,7 @@ class Scheduler:
                 with self.cache.batch():
                     now = time.monotonic()
                     self._completed()
-                    for running in self.running.values():
-                        if not running.timed_out and (now - running.started) * 1000 > running.spec.timeout_ms:
-                            running.timed_out = True
-                            self.cache.publish_failure(running.spec.device, running.spec.name)
-                            if self.diagnostics is not None:
-                                self.diagnostics.record(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
+                    self._check_timeouts(now)
                     self._schedule_due(now)
                     if self.stop_event.is_set():
                         break
