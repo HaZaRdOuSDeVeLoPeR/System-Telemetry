@@ -16,6 +16,33 @@ class MemoryCollectorTests(unittest.TestCase):
             self.assertEqual(values["HugePages_Total"], 4)
             self.assertNotIn("Bad", values)
 
+    def test_spd_device_discovery_is_cached_and_refreshes_after_ttl(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bus = root / "bus/i2c/devices"
+            first = bus / "6-0050"
+            first.mkdir(parents=True)
+            (first / "eeprom").write_bytes(bytes(1024))
+            (first / "name").write_text("spd5118")
+            collector = MODULE.MemoryCollector(root, root / "proc", root / "dev")
+            second = bus / "6-0052"
+
+            try:
+                with patch("core.discovery.time.monotonic", side_effect=[0.0, 1.0, 31.0]):
+                    initial = collector.discover_spd_devices()
+                    second.mkdir()
+                    (second / "eeprom").write_bytes(bytes(1024))
+                    (second / "name").write_text("spd5118")
+                    cached = collector.discover_spd_devices()
+                    refreshed = collector.discover_spd_devices()
+
+                self.assertEqual(initial, [first])
+                self.assertEqual(cached, [first])
+                self.assertEqual(refreshed, [first, second])
+            finally:
+                collector.close()
+
     def test_psi_parser_emits_scope_tagged_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "memory"

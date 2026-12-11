@@ -11,6 +11,7 @@ from typing import Any, Callable
 from core.models import Metric
 from core.registry import register
 from core.hwmon import HwmonReader, read_text
+from core.discovery import PathDiscoveryCache
 from core.metrics import _slug, _unit, _metric
 
 CONTROLLER_RE = re.compile(r"nvme(?P<controller>\d+)")
@@ -157,34 +158,32 @@ def read_controller_smart(
         raise OSError(f"NVMe admin command returned result 0x{result:08x}")
     return parse_smart_log(bytes(data))
 
-def discover_controllers(sys_root: Path) -> list[str]:
-    root = sys_root / "class/nvme"
-    if not root.exists():
-        return []
-    return sorted(
-        path.name for path in root.glob("nvme[0-9]*")
-        if path.is_dir() and path.name[4:].isdigit()
-    )
-
 class DiskCollector(HwmonReader):
     def __init__(self, sys_root: Path, proc_root: Path, dev_root: Path):
         super().__init__(sys_root)
         self.proc_root = proc_root
         self.dev_root = dev_root
         self.previous_io: dict[str, tuple[dict[str, int], float]] = {}
+        self.discovery_cache = PathDiscoveryCache()
 
     def controllers(self) -> list[Path]:
         root = self.sys_root / "class/nvme"
-        return sorted(
-            path for path in root.glob("nvme*")
-            if CONTROLLER_RE.fullmatch(path.name) and path.exists()
+        return self.discovery_cache.get(
+            "nvme_controllers",
+            lambda: sorted(
+                path for path in root.glob("nvme*")
+                if CONTROLLER_RE.fullmatch(path.name) and path.exists()
+            ),
         )
 
     def namespaces(self) -> list[Path]:
         root = self.sys_root / "class/block"
-        return sorted(
-            path for path in root.glob("nvme*n*")
-            if NAMESPACE_RE.fullmatch(path.name) and path.exists()
+        return self.discovery_cache.get(
+            "nvme_namespaces",
+            lambda: sorted(
+                path for path in root.glob("nvme*n*")
+                if NAMESPACE_RE.fullmatch(path.name) and path.exists()
+            ),
         )
 
     @staticmethod
@@ -242,6 +241,12 @@ class DiskCollector(HwmonReader):
         return records
 
     def discover_hwmon_chips(self, controller: Path) -> list[Path]:
+        return self.discovery_cache.get(
+            ("nvme_hwmon_chips", controller.name),
+            lambda: self._scan_hwmon_chips(controller),
+        )
+
+    def _scan_hwmon_chips(self, controller: Path) -> list[Path]:
         candidates: set[Path] = set()
         for pattern in ("device/hwmon/hwmon*", "hwmon/hwmon*"):
             candidates.update(controller.glob(pattern))
@@ -282,7 +287,11 @@ class DiskCollector(HwmonReader):
         records = []
         for controller in self.controllers():
             for chip in self.discover_hwmon_chips(controller):
-                for input_path in sorted(chip.glob("temp*_input")):
+                input_paths = self.discovery_cache.get(
+                    ("nvme_temp_inputs", str(chip)),
+                    lambda chip=chip: sorted(chip.glob("temp*_input")),
+                )
+                for input_path in input_paths:
                     index = input_path.name.removeprefix("temp").removesuffix("_input")
                     label = read_text(chip / f"temp{index}_label") or f"Sensor {index}"
                     raw_text = read_text(input_path)
@@ -357,9 +366,9 @@ class DiskCollector(HwmonReader):
 
     def smart_records(self) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
         records = []
-        for controller in discover_controllers(self.sys_root):
+        for controller in self.controllers():
             try:
-                records.append(("nvme_smart", read_controller_smart(controller, self.dev_root), {"controller": controller}))
+                records.append(("nvme_smart", read_controller_smart(controller.name, self.dev_root), {"controller": controller.name}))
             except (OSError, ValueError):
                 continue
         return records

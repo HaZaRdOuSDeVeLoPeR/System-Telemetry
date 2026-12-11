@@ -8,6 +8,7 @@ from core.models import Metric
 from core.metrics import _slug, _unit, _metric
 from core.registry import register
 from core.hwmon import HwmonReader, read_text
+from core.discovery import PathDiscoveryCache
 
 def parse_cpuinfo(path: Path) -> dict[str, str]:
     text = read_text(path)
@@ -54,6 +55,7 @@ class CPUCollector(HwmonReader):
         # utilization. Other /proc/stat categories contribute to the denominator
         # but are not exposed or individually calculated.
         self.previous_cpu_stats: dict[str, tuple[int, int, int, int, int]] = {}
+        self.discovery_cache = PathDiscoveryCache()
 
 
 
@@ -87,7 +89,14 @@ class CPUCollector(HwmonReader):
     def cpufreq_fields(self, wanted: set[str]) -> list[tuple[str, dict[str, float]]]:
         results = []
         root = self.sys_root / "devices/system/cpu/cpufreq"
-        for policy in sorted(root.glob("policy*"), key=lambda p: int(re.sub(r"\D", "", p.name) or 0)):
+        policies = self.discovery_cache.get(
+            "cpufreq_policies",
+            lambda: sorted(
+                (path for path in root.glob("policy*") if path.is_dir()),
+                key=lambda path: int(re.sub(r"\D", "", path.name) or 0),
+            ),
+        )
+        for policy in policies:
             related = read_text(policy / "related_cpus") or "unknown"
             cpu_id = related.split()[0]
             fields: dict[str, float] = {}

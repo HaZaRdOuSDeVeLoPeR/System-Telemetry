@@ -13,6 +13,7 @@ from typing import Any
 from core.models import Metric
 from core.registry import register
 from core.hwmon import HwmonReader, read_text
+from core.discovery import PathDiscoveryCache
 from core.metrics import _slug, _unit, _metric
 
 SMU_IOCTL_TRANSACTION = 0xC024B700
@@ -518,18 +519,29 @@ class MemoryCollector(HwmonReader):
         self.dev_root = dev_root
         self.previous_vmstat: dict[str, int] = {}
         self.umc_bandwidth = UMCBandwidthCounters(sys_root)
+        self.discovery_cache = PathDiscoveryCache()
 
     def discover_spd_devices(self) -> list[Path]:
         root = self.sys_root / "bus/i2c/devices"
-        found = []
-        for device in sorted(root.glob("*-*")):
-            if not (device / "eeprom").is_file():
-                continue
-            name = read_text(device / "name")
-            if name not in (None, "spd5118", "ee1004") and not (device / "driver/spd5118").exists():
-                continue
-            found.append(device)
-        return found
+
+        def discover() -> list[Path]:
+            found = []
+            for device in sorted(root.glob("*-*")):
+                eeprom = device / "eeprom"
+                if not eeprom.is_file():
+                    continue
+                name = read_text(device / "name")
+                if name not in (None, "spd5118", "ee1004") and not (device / "driver/spd5118").exists():
+                    continue
+                found.append(eeprom)
+            return found
+
+        # Cache the eeprom paths rather than only device directories so removal
+        # of the attribute invalidates the entry immediately.
+        return [
+            eeprom.parent
+            for eeprom in self.discovery_cache.get("spd_eeproms", discover)
+        ]
 
     def spd_records(self) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
         records = []
@@ -557,8 +569,12 @@ class MemoryCollector(HwmonReader):
     def dimm_temperature_records(self) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
         records = []
         for device in self.discover_spd_devices():
-            for hwmon in sorted((device / "hwmon").glob("hwmon*")):
-                raw_temp = read_text(hwmon / "temp1_input")
+            temp_inputs = self.discovery_cache.get(
+                ("spd_temp_inputs", device.name),
+                lambda device=device: sorted((device / "hwmon").glob("hwmon*/temp1_input")),
+            )
+            for temp_input in temp_inputs:
+                raw_temp = read_text(temp_input)
                 if raw_temp is None:
                     continue
                 try:

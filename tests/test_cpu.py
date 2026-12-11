@@ -20,6 +20,33 @@ class CpuCollectorTests(unittest.TestCase):
             self.assertEqual(cached, chip / "temp1_input")
             self.assertEqual(collector.hwmon_value("k10temp", "Tctl"), 51.5)
 
+    def test_cpufreq_policy_paths_are_cached_and_refresh_on_hotplug(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cpufreq = root / "devices/system/cpu/cpufreq"
+            policy0 = cpufreq / "policy0"
+            policy0.mkdir(parents=True)
+            (policy0 / "related_cpus").write_text("0")
+            (policy0 / "scaling_cur_freq").write_text("3000000")
+            collector = MODULE.CPUCollector(root, root)
+
+            policy1 = cpufreq / "policy1"
+            with patch("core.discovery.time.monotonic", side_effect=[0.0, 1.0, 31.0]):
+                first = collector.cpufreq_fields({"current_mhz"})
+                policy1.mkdir()
+                (policy1 / "related_cpus").write_text("1")
+                (policy1 / "scaling_cur_freq").write_text("4000000")
+                cached = collector.cpufreq_fields({"current_mhz"})
+                refreshed = collector.cpufreq_fields({"current_mhz"})
+
+            self.assertEqual(first, [("0", {"current_mhz": 3000.0})])
+            self.assertEqual(cached, first)
+            self.assertEqual(refreshed, [
+                ("0", {"current_mhz": 3000.0}),
+                ("1", {"current_mhz": 4000.0}),
+            ])
+
     def test_cpu_identity_is_exported_as_numeric_info_metric_with_string_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -71,6 +71,38 @@ class NvmeCollectorTests(unittest.TestCase):
             self.assertEqual(parsed["flushes_completed"], 8)
         self.assertIsNone(parse_block_stat("1 2 3"))
 
+    def test_controller_and_namespace_discovery_are_cached_and_refresh_on_hotplug(self):
+        from unittest.mock import patch
+        collector = self.collector()
+        controller1 = self.sys / "devices/pci0000:00/0000:00:02.0/nvme/nvme1"
+        controller1.mkdir(parents=True)
+        namespace1 = self.sys / "devices/virtual/block/nvme1n1"
+        (namespace1 / "queue").mkdir(parents=True)
+        (self.sys / "class/nvme/nvme1").symlink_to(controller1)
+        (self.sys / "class/block/nvme1n1").symlink_to(namespace1)
+
+        with patch("core.discovery.time.monotonic", side_effect=[0.0, 0.0, 1.0, 1.0, 31.0, 31.0]):
+            initial_controllers = collector.controllers()
+            initial_namespaces = collector.namespaces()
+            # Both discoveries are cached independently.
+            controller2 = self.sys / "devices/pci0000:00/0000:00:03.0/nvme/nvme2"
+            controller2.mkdir(parents=True)
+            namespace2 = self.sys / "devices/virtual/block/nvme2n1"
+            (namespace2 / "queue").mkdir(parents=True)
+            (self.sys / "class/nvme/nvme2").symlink_to(controller2)
+            (self.sys / "class/block/nvme2n1").symlink_to(namespace2)
+            cached_controllers = collector.controllers()
+            cached_namespaces = collector.namespaces()
+            refreshed_controllers = collector.controllers()
+            refreshed_namespaces = collector.namespaces()
+
+        self.assertEqual([path.name for path in initial_controllers], ["nvme0", "nvme1"])
+        self.assertEqual([path.name for path in initial_namespaces], ["nvme0n1", "nvme1n1"])
+        self.assertEqual(cached_controllers, initial_controllers)
+        self.assertEqual(cached_namespaces, initial_namespaces)
+        self.assertEqual([path.name for path in refreshed_controllers], ["nvme0", "nvme1", "nvme2"])
+        self.assertEqual([path.name for path in refreshed_namespaces], ["nvme0n1", "nvme1n1", "nvme2n1"])
+
     def test_controller_and_namespace_identity(self):
         collector: Any = self.collector()
         controller = collector.controller_info()
