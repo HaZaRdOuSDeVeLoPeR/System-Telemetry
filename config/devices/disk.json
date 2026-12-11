@@ -6,9 +6,9 @@
       "name": "controller_info",
       "collector": "disk.collect_metric",
       "enabled": true,
-      "interval_ms": 600000,
+      "interval_ms": 3600000,
       "timeout_ms": 1500,
-      "priority": 80,
+      "priority": 60,
       "settings": {
         "metric": {
           "name": "nvme_controller_info",
@@ -22,7 +22,7 @@
       "name": "namespace_info",
       "collector": "disk.collect_metric",
       "enabled": true,
-      "interval_ms": 600000,
+      "interval_ms": 3600000,
       "timeout_ms": 1500,
       "priority": 80,
       "settings": {
@@ -54,7 +54,7 @@
       "name": "io",
       "collector": "disk.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 1500,
       "timeout_ms": 1500,
       "priority": 10,
       "settings": {
@@ -70,7 +70,7 @@
       "name": "smart",
       "collector": "disk.collect_metric",
       "enabled": true,
-      "interval_ms": 5000,
+      "interval_ms": 600000,
       "timeout_ms": 5000,
       "priority": 30,
       "settings": {

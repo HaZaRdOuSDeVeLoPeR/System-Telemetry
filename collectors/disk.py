@@ -1,4 +1,5 @@
 from __future__ import annotations
+import atexit
 import ctypes
 import fcntl
 import os
@@ -294,7 +295,7 @@ class DiskCollector(HwmonReader):
                 for input_path in input_paths:
                     index = input_path.name.removeprefix("temp").removesuffix("_input")
                     label = read_text(chip / f"temp{index}_label") or f"Sensor {index}"
-                    raw_text = read_text(input_path)
+                    raw_text = self.read_text(input_path)
                     try:
                         raw = int(raw_text) if raw_text is not None else None
                     except ValueError:
@@ -319,7 +320,7 @@ class DiskCollector(HwmonReader):
             if not match:
                 continue
             controller = f"nvme{match.group('controller')}"
-            stats_text = read_text(namespace / "stat")
+            stats_text = self.read_text(namespace / "stat")
             stats = parse_block_stat(stats_text) if stats_text else None
             if stats is None:
                 continue
@@ -353,8 +354,8 @@ class DiskCollector(HwmonReader):
                     write_delta = stats["sectors_written"] - previous_stats["sectors_written"]
                     busy_delta = stats["io_time_ms"] - previous_stats["io_time_ms"]
                     if read_delta >= 0 and write_delta >= 0:
-                        fields["read_bytes_per_second"] = read_delta * SECTOR_BYTES / elapsed
-                        fields["write_bytes_per_second"] = write_delta * SECTOR_BYTES / elapsed
+                        fields["read_bytes_per_second"] = round((read_delta * SECTOR_BYTES / elapsed), 1)
+                        fields["write_bytes_per_second"] = round((write_delta * SECTOR_BYTES / elapsed), 1)
                     if busy_delta >= 0:
                         fields["io_utilization_percent"] = min(100.0, busy_delta / (elapsed * 1000.0) * 100.0)
             self.previous_io[device] = (stats, now)
@@ -430,3 +431,13 @@ def collect_disk_metric(settings: dict[str, Any]) -> dict[str, Metric]:
         if collector is None:
             collector = _STATE[key] = DiskCollector(sys_root, proc_root, dev_root)
     return _flatten_disk(collector.collect_metric(metric))
+
+
+def _shutdown() -> None:
+    with _STATE_LOCK:
+        for collector in _STATE.values():
+            collector.close()
+        _STATE.clear()
+
+
+atexit.register(_shutdown)

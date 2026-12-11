@@ -65,12 +65,12 @@ def decode_ddr5_spd(raw: bytes, slot: str) -> dict[str, Any] | None:
         "crc_valid": expected_crc == actual_crc,
     }
 
-def parse_meminfo(path: Path) -> dict[str, int]:
+def parse_meminfo(path: Path, reader=read_text) -> dict[str, int]:
     values: dict[str, int] = {}
-    try:
-        lines = path.read_text(encoding="ascii").splitlines()
-    except OSError:
+    text = reader(path)
+    if text is None:
         return values
+    lines = text.splitlines()
     for line in lines:
         if ":" not in line:
             continue
@@ -86,12 +86,12 @@ def parse_meminfo(path: Path) -> dict[str, int]:
         values[key] = value * 1024 if len(parts) > 1 and parts[1] == "kB" else value
     return values
 
-def parse_key_values(path: Path) -> dict[str, int]:
+def parse_key_values(path: Path, reader=read_text) -> dict[str, int]:
     values: dict[str, int] = {}
-    try:
-        lines = path.read_text(encoding="ascii").splitlines()
-    except OSError:
+    text = reader(path)
+    if text is None:
         return values
+    lines = text.splitlines()
     for line in lines:
         parts = line.split()
         if len(parts) != 2:
@@ -102,12 +102,12 @@ def parse_key_values(path: Path) -> dict[str, int]:
             continue
     return values
 
-def parse_psi(path: Path) -> list[tuple[str, dict[str, float | int], dict[str, str] | None]]:
+def parse_psi(path: Path, reader=read_text) -> list[tuple[str, dict[str, float | int], dict[str, str] | None]]:
     output = []
-    try:
-        lines = path.read_text(encoding="ascii").splitlines()
-    except OSError:
+    text = reader(path)
+    if text is None:
         return output
+    lines = text.splitlines()
     for line in lines:
         parts = line.split()
         if not parts or parts[0] not in ("some", "full"):
@@ -574,7 +574,7 @@ class MemoryCollector(HwmonReader):
                 lambda device=device: sorted((device / "hwmon").glob("hwmon*/temp1_input")),
             )
             for temp_input in temp_inputs:
-                raw_temp = read_text(temp_input)
+                raw_temp = self.read_text(temp_input)
                 if raw_temp is None:
                     continue
                 try:
@@ -612,7 +612,7 @@ class MemoryCollector(HwmonReader):
     def collect_metric(self, metric: dict[str, Any]) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
         name = metric["name"]
         if name == "memory_usage":
-            values = parse_meminfo(self.proc_root / "meminfo")
+            values = parse_meminfo(self.proc_root / "meminfo", self.read_text)
             fields = {out: values[src] for out, src in metric.get("fields", {}).items() if src in values}
             # This is a derived value, not a kernel-provided meminfo field.
             # Derive it from the same sample as total/free to avoid temporal skew.
@@ -620,13 +620,13 @@ class MemoryCollector(HwmonReader):
                 fields["usage_bytes"] = values["MemTotal"] - values["MemAvailable"]
             return [(name, fields, None)] if fields else []
         if name == "memory_vmstat":
-            values = parse_key_values(self.proc_root / "vmstat")
+            values = parse_key_values(self.proc_root / "vmstat", self.read_text)
             fields = {field: values[field] for field in metric.get("fields", []) if field in values}
             return [(name, fields, None)] if fields else []
         if name == "memory_pressure":
-            return parse_psi(self.proc_root / "pressure/memory")
+            return parse_psi(self.proc_root / "pressure/memory", self.read_text)
         if name == "memory_swap":
-            values = parse_meminfo(self.proc_root / "meminfo")
+            values = parse_meminfo(self.proc_root / "meminfo", self.read_text)
             fields = {out: values[src] for out, src in metric.get("fields", {}).items() if src in values}
             return [(name, fields, None)] if fields else []
         if name == "memory_static":
@@ -661,6 +661,7 @@ class MemoryCollector(HwmonReader):
 
     def close(self) -> None:
         self.umc_bandwidth.close()
+        super().close()
 
 
 def _flatten_memory(records: list[tuple[str, dict[str, Any], dict[str, str] | None]]) -> dict[str, Metric]:

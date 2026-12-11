@@ -6,7 +6,7 @@
       "name": "usage",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 2000,
       "timeout_ms": 1500,
       "priority": 10,
       "settings": {
@@ -61,9 +61,9 @@
       "name": "vmstat",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 4000,
       "timeout_ms": 1500,
-      "priority": 20,
+      "priority": 40,
       "settings": {
         "metric": {
           "name": "memory_vmstat",
@@ -91,9 +91,9 @@
       "name": "pressure",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 4000,
       "timeout_ms": 1500,
-      "priority": 20,
+      "priority": 40,
       "settings": {
         "metric": {
           "name": "memory_pressure",
@@ -107,7 +107,7 @@
       "name": "static",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 600000,
+      "interval_ms": 3600000,
       "timeout_ms": 5000,
       "priority": 80,
       "settings": {
@@ -123,9 +123,9 @@
       "name": "dimm_temperature",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 2000,
+      "interval_ms": 4000,
       "timeout_ms": 1500,
-      "priority": 20,
+      "priority": 30,
       "settings": {
         "metric": {
           "name": "memory_dimm_temperature",
@@ -139,9 +139,9 @@
       "name": "voltage",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 2000,
+      "interval_ms": 3000,
       "timeout_ms": 1500,
-      "priority": 20,
+      "priority": 30,
       "settings": {
         "metric": {
           "name": "memory_voltage",
@@ -164,7 +164,7 @@
       "name": "bandwidth",
       "collector": "memory.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 2000,
       "timeout_ms": 1500,
       "priority": 10,
       "settings": {
@@ -184,7 +184,7 @@
       "enabled": true,
       "interval_ms": 5000,
       "timeout_ms": 5000,
-      "priority": 50,
+      "priority": 60,
       "settings": {
         "metric": {
           "name": "memory_controller",

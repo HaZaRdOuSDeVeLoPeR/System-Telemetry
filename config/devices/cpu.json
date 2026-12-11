@@ -6,7 +6,7 @@
       "name": "identity",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 600000,
+      "interval_ms": 3600000,
       "timeout_ms": 1500,
       "priority": 80,
       "settings": {
@@ -29,7 +29,7 @@
       "name": "topology",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 600000,
+      "interval_ms": 3600000,
       "timeout_ms": 1500,
       "priority": 80,
       "settings": {
@@ -50,7 +50,7 @@
       "name": "cache",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 600000,
+      "interval_ms": 3600000,
       "timeout_ms": 1500,
       "priority": 80,
       "settings": {
@@ -90,7 +90,7 @@
       "name": "frequency",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 500,
+      "interval_ms": 1500,
       "timeout_ms": 1500,
       "priority": 20,
       "settings": {
@@ -109,7 +109,7 @@
       "collector": "cpu.collect_metric",
       "enabled": true,
       "interval_ms": 1000,
-      "timeout_ms": 1500,
+      "timeout_ms": 1000,
       "priority": 10,
       "settings": {
         "metric": {
@@ -128,9 +128,9 @@
       "name": "temperature",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 2000,
       "timeout_ms": 1500,
-      "priority": 10,
+      "priority": 20,
       "settings": {
         "metric": {
           "name": "cpu_temperature",
@@ -188,8 +188,8 @@
       "name": "sensor_status",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 10000,
-      "timeout_ms": 1500,
+      "interval_ms": 300000,
+      "timeout_ms": 2000,
       "priority": 50,
       "settings": {
         "metric": {
@@ -207,7 +207,7 @@
       "name": "energy",
       "collector": "cpu.collect_metric",
       "enabled": true,
-      "interval_ms": 1000,
+      "interval_ms": 1500,
       "timeout_ms": 1500,
       "priority": 10,
       "settings": {
@@ -246,7 +246,7 @@
               "field": "socket_j"
             }
           ],
-          "unit_scale": 1e-06,
+          "unit_scale": 0.001,
           "derive_power": true,
           "source_status_chip": "zenergy"
         }

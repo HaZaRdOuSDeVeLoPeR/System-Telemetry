@@ -1,4 +1,5 @@
 from __future__ import annotations
+import atexit
 import re
 import time
 import threading
@@ -102,7 +103,7 @@ class CPUCollector(HwmonReader):
             fields: dict[str, float] = {}
             sources = {"current_mhz": "scaling_cur_freq", "minimum_mhz": "scaling_min_freq", "maximum_mhz": "scaling_max_freq"}
             for target in wanted:
-                raw = read_text(policy / sources[target])
+                raw = self.read_text(policy / sources[target])
                 if raw is not None:
                     try:
                         fields[target] = float(raw) / 1000.0
@@ -113,7 +114,7 @@ class CPUCollector(HwmonReader):
         return results
 
     def cpu_usage(self, wanted: set[str] | None = None) -> list[tuple[str, dict[str, Any], dict[str, str] | None]]:
-        text = read_text(self.proc_root / "stat")
+        text = self.read_text(self.proc_root / "stat")
         if not text:
             return []
         requested = wanted if wanted is not None else {"usage_user", "usage_system", "usage_total"}
@@ -155,12 +156,12 @@ class CPUCollector(HwmonReader):
             if "usage_user" in requested:
                 delta_user = max(0, user - previous[1])
                 delta_guest = max(0, guest - previous[4])
-                fields["usage_user"] = max(0, delta_user - delta_guest) * scale
+                fields["usage_user"] = round((max(0, delta_user - delta_guest) * scale), 1)
             if "usage_system" in requested:
-                fields["usage_system"] = max(0, system - previous[2]) * scale
+                fields["usage_system"] = round((max(0, system - previous[2]) * scale), 1)
             if "usage_total" in requested:
                 delta_idle = max(0, idle - previous[3])
-                fields["usage_total"] = max(0.0, min(100.0, 100.0 - delta_idle * scale))
+                fields["usage_total"] = round((max(0.0, min(100.0, 100.0 - delta_idle * scale))), 1)
 
             tags = {"cpu": name[3:]} if name != "cpu" else {"cpu": "cpu-total"}
             if fields:
@@ -309,3 +310,13 @@ def collect_cpu_metric(settings: dict[str, Any]) -> dict[str, Metric]:
         if collector is None:
             collector = _STATE[key] = CPUCollector(sys_root, proc_root)
     return _flatten_cpu(collector.collect_metric(metric))
+
+
+def _shutdown() -> None:
+    with _STATE_LOCK:
+        for collector in _STATE.values():
+            collector.close()
+        _STATE.clear()
+
+
+atexit.register(_shutdown)
