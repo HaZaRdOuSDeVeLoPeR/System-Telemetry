@@ -135,24 +135,26 @@ class Scheduler:
         LOG.info("scheduler started: %d enabled jobs", len(self.jobs))
         try:
             while not self.stop_event.is_set():
-                now = time.monotonic()
-                self._completed()
-                for running in self.running.values():
-                    if not running.timed_out and (now - running.started) * 1000 > running.spec.timeout_ms:
-                        running.timed_out = True
-                        self.cache.publish_job_status(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
-                        if self.diagnostics is not None:
-                            self.diagnostics.record(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
-                self._schedule_due(now)
-                if self.stop_event.is_set():
-                    break
-                next_deadline = min(self.deadlines.values(), default=now + 1.0)
-                delay = max(0.01, min(1.0, next_deadline - time.monotonic()))
+                with self.cache.batch():
+                    now = time.monotonic()
+                    self._completed()
+                    for running in self.running.values():
+                        if not running.timed_out and (now - running.started) * 1000 > running.spec.timeout_ms:
+                            running.timed_out = True
+                            self.cache.publish_job_status(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
+                            if self.diagnostics is not None:
+                                self.diagnostics.record(running.spec.device, running.spec.name, "timeout", timeout_ms=running.spec.timeout_ms)
+                    self._schedule_due(now)
+                    if self.stop_event.is_set():
+                        break
+                    next_deadline = min(self.deadlines.values(), default=now + 1.0)
+                    delay = max(0.01, min(1.0, next_deadline - time.monotonic()))
                 with self.condition:
                     self.condition.wait(timeout=delay)
         finally:
             self.executor.shutdown()
-            self._completed()
+            with self.cache.batch():
+                self._completed()
             LOG.info("scheduler stopped")
 
 

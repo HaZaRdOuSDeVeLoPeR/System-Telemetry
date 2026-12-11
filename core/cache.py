@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from .models import Metric
@@ -15,7 +16,23 @@ class CacheManager:
         self.mode = mode
         self._lock = threading.RLock()
         self._documents: dict[str, dict[str, Any]] = {}
+        self._batch_depth = 0
+        self._dirty_devices: set[str] = set()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o755)
+
+    @contextmanager
+    def batch(self):
+        """Coalesce cache mutations and publish each dirty device once on exit."""
+        with self._lock:
+            self._batch_depth += 1
+            try:
+                yield self
+            finally:
+                self._batch_depth -= 1
+                if self._batch_depth == 0:
+                    for device in sorted(self._dirty_devices):
+                        self._write_now(device, self._documents[device])
+                        self._dirty_devices.discard(device)
 
     def _document(self, device: str) -> dict[str, Any]:
         if device not in self._documents:
@@ -75,6 +92,12 @@ class CacheManager:
             self._write(device, document)
 
     def _write(self, device: str, document: dict[str, Any]) -> None:
+        if self._batch_depth:
+            self._dirty_devices.add(device)
+            return
+        self._write_now(device, document)
+
+    def _write_now(self, device: str, document: dict[str, Any]) -> None:
         destination = self.directory / f"{device}-telemetry.json"
         fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=self.directory)
         try:
