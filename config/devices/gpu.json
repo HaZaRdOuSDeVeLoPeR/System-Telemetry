@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "device": "gpu",
+  "jobs": [
+    {
+      "name": "identity",
+      "collector": "gpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 3600000,
+      "timeout_ms": 5000,
+      "priority": 80,
+      "settings": {
+        "metric": {
+          "name": "gpu_identity"
+        }
+      }
+    },
+    {
+      "name": "telemetry",
+      "collector": "gpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 1000,
+      "timeout_ms": 1500,
+      "priority": 10,
+      "settings": {
+        "metric": {
+          "name": "gpu_telemetry"
+        }
+      }
+    },
+    {
+      "name": "memory_fan",
+      "collector": "gpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 3000,
+      "timeout_ms": 3000,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "gpu_memory_fan"
+        }
+      }
+    },
+    {
+      "name": "sensors",
+      "collector": "gpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 2000,
+      "timeout_ms": 2000,
+      "priority": 20,
+      "settings": {
+        "metric": {
+          "name": "gpu_sensors"
+        }
+      }
+    },
+    {
+      "name": "pcie_throughput",
+      "collector": "gpu.collect_metric",
+      "enabled": true,
+      "interval_ms": 3000,
+      "timeout_ms": 3000,
+      "priority": 60,
+      "settings": {
+        "metric": {
+          "name": "gpu_pcie_throughput"
+        }
+      }
+    }
+  ]
+}

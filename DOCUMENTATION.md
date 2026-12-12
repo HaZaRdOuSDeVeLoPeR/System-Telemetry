@@ -18,8 +18,8 @@ scheduler.json + devices/*.json
        result validation
              |
        CacheManager
-       /     |      \
-    cpu    memory   disk JSON caches
+       /     |      |      \
+    cpu  memory  disk    gpu JSON caches
 ```
 
 ## 2. Scheduling model
@@ -43,12 +43,13 @@ Metric names use a hierarchical `device.*` namespace. A metric record contains `
 - `/run/system-telemetry/cpu-telemetry.json`
 - `/run/system-telemetry/memory-telemetry.json`
 - `/run/system-telemetry/disk-telemetry.json`
+- `/run/system-telemetry/gpu-telemetry.json`
 
 The scheduler is the only cache writer. `CacheManager` serializes each device document to a uniquely named temporary file in the same directory, flushes the userspace stream, applies the target mode, and calls `os.replace()`. The rename is atomic because the temporary and destination files share a filesystem. `fsync()` is intentionally omitted: this guarantees atomic visibility, not persistence through sudden power loss. A failed collection marks the affected metrics stale but does not erase the last successful metric value or its collection timestamp.
 
 ## 5. Collection source policy
 
-Source selection is an implementation-time research workflow, not a runtime fallback chain. For each metric, investigate device files first, then ioctl, native shared libraries, and CLI utilities. Select and document exactly one source for that metric. The unified `collectors/cpu.py`, `collectors/memory.py`, and `collectors/disk.py` modules preserve the collection algorithms and metric catalogue of the original CPU, memory, and NVMe integrations while executing synchronously under the new central scheduler. There is one registered entry point per device module; no parallel collection implementation or device-owned scheduler is used. See [SOURCE_SELECTION.md](docs/SOURCE_SELECTION.md) for the metric-by-metric decisions.
+Source selection is an implementation-time research workflow, not a runtime fallback chain. For each metric, investigate device files first, then ioctl, native shared libraries, and CLI utilities. Select and document exactly one source for that metric. The unified `collectors/cpu.py`, `collectors/memory.py`, `collectors/disk.py`, and `collectors/gpu.py` modules preserve the relevant collection algorithms and metric catalogues while executing synchronously under the central scheduler. There is one registered entry point per device module; no parallel collection implementation or device-owned scheduler is used. See [SOURCE_SELECTION.md](docs/SOURCE_SELECTION.md) for the metric-by-metric decisions.
 
 ## 6. Current collectors
 
@@ -80,20 +81,87 @@ Source selection is an implementation-time research workflow, not a runtime fall
 
 The public device namespace is `disk.*`, not `nvme.*`. The current disk implementation is NVMe-focused; SATA and other storage interfaces are not yet included.
 
-## 7. Installation and service
+### NVIDIA GPU
+
+The NVIDIA collector is implemented in the unified `collectors/gpu.py` module and uses the same central scheduler, shared execution pool, metric model, and per-device cache as CPU, memory, and disk. It does not contain a private scheduler or worker pool. GPU metrics are published to `/run/system-telemetry/gpu-telemetry.json` under the `gpu.*` namespace.
+
+The collector uses direct NVML calls through the optional `pynvml` Python binding for standard NVIDIA management telemetry, the NVIDIA driver-provided `libnvidia-api.so.1` query interface for core voltage/hotspot/memory temperature, and PCI sysfs for PCI identity and topology. It does not invoke `nvidia-smi`, connect to LACT, or require the LACT daemon. Systems without NVIDIA hardware can run the rest of System-Telemetry; GPU metrics remain unavailable.
+
+The default GPU device selection is NVML index 0 and NVAPI physical-GPU index 0. Collector settings can select `gpu_index`, `nvapi_index`, or an exact `pci_bus_id` if a multi-GPU system needs explicit selection. NVML and NVAPI indices are separate interfaces and must be mapped deliberately on multi-GPU systems.
+
+GPU jobs have independent deadlines:
+
+| Job | Interval | Collection group |
+|---|---:|---|
+| `identity` | 1 hour | GPU identity, VBIOS, architecture, VRAM capacity, power constraints and PCI topology |
+| `telemetry` | 1 second | GPU temperature/utilization, current clocks, power/energy, P-state, encoder/decoder, current PCIe link and throttle reasons |
+| `memory_fan` | 3 seconds | VRAM used/free/reserved, enforced power limit, fan percentage and fan RPM |
+| `sensors` | 2 seconds | NVAPI hotspot/memory temperatures and core voltage, plus GPU-associated hwmon readings and sensor status |
+| `pcie_throughput` | 60 seconds | PCIe receive/transmit throughput |
+
+PCIe throughput is deliberately isolated from the fast job. On the validated driver, each `nvmlDeviceGetPcieThroughput` call takes approximately 20 ms because it samples an internal counter over a 20 ms window. The RX and TX queries are separate calls. The metric is retained for v2.7.0 parity but sampled less frequently so it cannot delay ordinary GPU telemetry.
+
+| Metric ID | Unit | Description | Source |
+|---|---|---|---|
+| `gpu.temperature_c` | °C | GPU edge temperature | NVML |
+| `gpu.hotspot_temperature_c` | °C | GPU hotspot temperature | NVAPI thermal sensor structure |
+| `gpu.memory_temperature_c` | °C | VRAM temperature | NVAPI thermal sensor structure |
+| `gpu.voltage_v` | V | GPU core voltage | NVAPI voltage-rail status |
+| `gpu.utilization_pct` | % | GPU utilization | NVML |
+| `gpu.memory_utilization_pct` | % | Global device-memory utilization | NVML |
+| `gpu.vram_used_mib` | MiB | VRAM used | NVML Memory v2 |
+| `gpu.vram_reserved_mib` | MiB | VRAM reserved separately from used memory | NVML Memory v2 |
+| `gpu.vram_free_mib` | MiB | VRAM free | NVML Memory v2 |
+| `gpu.core_clock_mhz` | MHz | Graphics clock | NVML |
+| `gpu.sm_clock_mhz` | MHz | SM clock | NVML |
+| `gpu.memory_clock_mhz` | MHz | Memory clock | NVML |
+| `gpu.video_clock_mhz` | MHz | Video clock | NVML |
+| `gpu.power_w` | W | Instantaneous board power draw | NVML |
+| `gpu.energy_j` | J | Cumulative GPU energy consumption | NVML |
+| `gpu.power_limit_w` | W | Enforced power limit | NVML |
+| `gpu.fan_speed_pct` | % | Fan speed percentage | NVML |
+| `gpu.fan_speed_rpm` | RPM | Fan 0 RPM reading | NVML versioned fan API |
+| `gpu.performance_state` | index | NVML performance state | NVML |
+| `gpu.encoder_utilization_pct` | % | NVENC utilization | NVML |
+| `gpu.decoder_utilization_pct` | % | NVDEC utilization | NVML |
+| `gpu.pcie_rx_kb_s` | kB/s | PCIe receive throughput | NVML |
+| `gpu.pcie_tx_kb_s` | kB/s | PCIe transmit throughput | NVML |
+| `gpu.pcie_generation_current` | generation | Current negotiated PCIe generation | NVML |
+| `gpu.pcie_width_current` | lanes | Current negotiated PCIe width | NVML |
+| `gpu.throttle_reasons` | json | Human-readable current clock-event reason labels (for example, `GPU Idle`) | NVML |
+| `gpu.sensors` | json | Supplementary labelled GPU hwmon temperature, fan and average-power readings | PCI-associated hwmon sysfs |
+| `gpu.memory_chip_0_temperature_c` … `gpu.memory_chip_5_temperature_c` | °C | Individual VRAM-chip temperatures (null when unavailable) | NVAPI thermal v2 |
+| `gpu.sensor_status.*` | bool / °C / count / text | Scalar NVAPI and hwmon availability, diagnostic core temperature, and query errors | NVAPI + hwmon |
+| `gpu.name` | text | GPU model name | NVML |
+| `gpu.uuid` | text | Stable GPU UUID | NVML |
+| `gpu.pci_bus_id` | text | PCI bus address | NVML |
+| `gpu.driver_version` | text | NVIDIA driver version | NVML |
+| `gpu.architecture` | text | NVML architecture enumeration | NVML |
+| `gpu.vbios_version` | text | GPU VBIOS version | NVML |
+| `gpu.vram_total_mib` | MiB | Total VRAM capacity | NVML Memory v2 |
+| `gpu.power_limit_min_w` | W | Minimum supported power limit | NVML |
+| `gpu.power_limit_max_w` | W | Maximum supported power limit | NVML |
+| `gpu.power_limit_default_w` | W | Default power limit | NVML |
+| `gpu.pcie.*` | text / index / generation / lanes | Scalar PCI endpoint identity, driver, NUMA node, link capabilities, upstream bridge fields, and NVML maximum link capabilities | PCI sysfs + NVML |
+
+NVAPI thermal temperatures are decoded from signed Q8.8 values; the core-voltage field is converted from microvolts to volts. Thermal v2 exposes the core, hotspot, and six individual VRAM-chip readings. `gpu.memory_temperature_c` is the maximum valid VRAM-chip reading, while `gpu.memory_chip_0_temperature_c` through `gpu.memory_chip_5_temperature_c` retain the individual readings. If thermal v2 is unavailable, the collector retries the compatible v1 structure; that older interface exposes only one memory reading, which is published as chip 0 while chips 1–5 remain null. The NVAPI core-temperature value is retained as `gpu.sensor_status.core_temperature_c` for comparison, while the published `gpu.temperature_c` uses NVML. Unsupported sensors remain null; the collector does not estimate hotspot or memory temperature from another source. PCIe endpoint and upstream-bridge properties are separate scalar `gpu.pcie.*` metrics rather than one nested JSON value. Retired aggregate `gpu.pcie` and `gpu.sensor_status` cache entries are removed during cache migration so old nested values cannot persist beside the scalar metrics. Clock-event reasons use NVML's current event-reason API and are published as human-readable labels rather than a raw bitmask object. The endpoint's maximum link generation is distinct from the system-constrained maximum reported by NVML; for example, a Gen4 GPU behind a Gen3 upstream bridge reports GPU maximum Gen4 and system maximum Gen3.
+
+The optional Python binding is `nvidia-ml-py` (`pynvml` import). The NVIDIA driver must provide `libnvidia-ml.so.1` and `libnvidia-api.so.1`. LACT is not used; no LACT installation, service, socket, or package is required.
+
+## 8. Installation and service
 
 `install.sh` installs the program under `/usr/lib/system-telemetry`, replaces the configuration tree under `/etc/system-telemetry`, installs one systemd unit, and enables the service. The service creates `/run/system-telemetry` through `RuntimeDirectory` and starts at boot. The installer performs a clean replacement of the installed program and shipped configuration. Back up `/etc/system-telemetry` before upgrading if you have customized job settings; restore or merge those settings into the new device configuration files after installation.
 
 The service currently runs as root to support hardware interfaces. systemd filesystem protections are enabled, with a narrowly scoped writable exception for the SMN sysfs mailbox. `RuntimeDirectoryPreserve=yes` retains the cache when the service stops or is uninstalled, but `/run` is volatile and the cache is cleared at reboot. The sandbox policy will need to be revisited as additional device interfaces are introduced; do not assume the current `ReadOnlyPaths` policy is sufficient for every future collector.
 
-## 8. Validation and limitations
+## 9. Validation and limitations
 
 Run configuration validation with `python telemetry.py --check-config` and unit tests with `python -m unittest discover -s tests -v`.
 
 Current limitations:
 
 - No live configuration reload.
-- GPU, network, graphics, and general motherboard collectors remain future integrations.
+- Network, graphics, and general motherboard collectors remain future integrations.
 - CPU utilization, energy-derived power, and DRAM bandwidth require successive samples before rates can be published.
 - Ryzen SMU/UMC register decoding is generation-specific; the current implementation targets the Raphael layout used by this machine.
 - Thread-mode timeouts cannot forcibly terminate a blocked Python thread.

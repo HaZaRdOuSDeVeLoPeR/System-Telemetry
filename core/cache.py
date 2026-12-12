@@ -11,6 +11,10 @@ from .models import Metric
 
 class CacheManager:
     """Single-writer, per-device JSON caches with atomic visibility."""
+
+    # Retired aggregate GPU metrics are removed when an existing cache is loaded.
+    # Their replacements are the scalar gpu.pcie.* and gpu.sensor_status.* metrics.
+    _RETIRED_METRICS = {"gpu": {"gpu.pcie", "gpu.sensor_status"}}
     def __init__(self, directory: Path, mode: int = 0o644):
         self.directory = directory
         self.mode = mode
@@ -46,6 +50,9 @@ class CacheManager:
                 # Values loaded from a previous service lifetime are stale until
                 # their owning job successfully refreshes them.
                 migrated = existing.pop("jobs", None) is not None
+                for retired_name in self._RETIRED_METRICS.get(device, set()):
+                    if existing["metrics"].pop(retired_name, None) is not None:
+                        migrated = True
                 for record in existing["metrics"].values():
                     if not isinstance(record, dict):
                         continue

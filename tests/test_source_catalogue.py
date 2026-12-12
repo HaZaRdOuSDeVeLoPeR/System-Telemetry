@@ -24,6 +24,10 @@ class SourceCatalogueTests(unittest.TestCase):
                 "controller_info": 3600000, "namespace_info": 3600000,
                 "temperature": 2000, "io": 1500, "smart": 600000,
             },
+            "gpu": {
+                "identity": 3600000, "telemetry": 1000, "memory_fan": 3000,
+                "sensors": 2000, "pcie_throughput": 60000,
+            },
         }
         for device, intervals in expected.items():
             config = json.loads((self.root / f"{device}.json").read_text())
@@ -48,6 +52,15 @@ class SourceCatalogueTests(unittest.TestCase):
             "vddcr_soc_v", "vddcr_misc_v", "fclk_mhz", "uclk_mhz", "mclk_mhz", "cldo_vddp_v",
         ])
         self.assertEqual(jobs["voltage_clock"]["interval_ms"], 3000)
+
+    def test_gpu_jobs_keep_expensive_pcie_sampling_separate(self):
+        gpu = json.loads((self.root / "gpu.json").read_text())
+        jobs = {job["name"]: job for job in gpu["jobs"]}
+        self.assertEqual(jobs["telemetry"]["settings"]["metric"]["name"], "gpu_telemetry")
+        self.assertEqual(jobs["memory_fan"]["settings"]["metric"]["name"], "gpu_memory_fan")
+        self.assertEqual(jobs["sensors"]["settings"]["metric"]["name"], "gpu_sensors")
+        self.assertEqual(jobs["pcie_throughput"]["interval_ms"], 60000)
+        self.assertEqual(jobs["pcie_throughput"]["timeout_ms"], 5000)
 
 
 if __name__ == "__main__":

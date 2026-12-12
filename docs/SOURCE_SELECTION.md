@@ -26,5 +26,16 @@ Source selection is an implementation-time research workflow, not a runtime fall
 | Disk | I/O counters and throughput | block sysfs `stat` | Read/write/merge/discard/flush counters, cumulative bytes, time counters, rates and utilization. |
 | Disk | Temperature | NVMe-associated hwmon sysfs | Associate hwmon devices with controllers using resolved sysfs ancestry. |
 | Disk | SMART health | NVMe admin ioctl, Get Log Page | Read-only SMART/Health Information log; no `nvme-cli` subprocess and no modifying command. |
+| GPU | Device identity and inventory | NVML + PCI sysfs | NVML device identity, driver/VBIOS/architecture, VRAM capacity and power constraints; PCI sysfs supplies endpoint IDs, kernel driver, NUMA and upstream bridge topology. |
+| GPU | Temperature, utilization, clocks and power | NVML | Direct `pynvml` calls; no `nvidia-smi` subprocess. GPU edge temperature is the NVML GPU sensor. |
+| GPU | VRAM usage and reserved memory | NVML `nvmlDeviceGetMemoryInfo_v2` | Versioned memory structure preserves `reserved` separately from `used`; v1 is retained as a binding/driver compatibility path when v2 is unavailable. |
+| GPU | Energy and power limit | NVML | Total energy is converted from millijoules to joules; power draw and enforced power limit are converted from milliwatts to watts. |
+| GPU | Fan and video engines | NVML | Fan percentage, versioned fan RPM, and NVENC/NVDEC utilization. |
+| GPU | PCIe link and throughput | NVML | Current/system/GPU maximum link generation and width; RX/TX throughput is isolated in a 60-second job because each API query incurs an approximately 20 ms sampling interval on this driver. |
+| GPU | Clock-throttle reasons | NVML | Preserve the raw bitmask and decode active reason flags, including the normal `GpuIdle` state. |
+| GPU | Hotspot, per-chip VRAM temperature and core voltage | NVIDIA NVAPI (`libnvidia-api.so.1`) | Thermal v2 returns core, hotspot, and six VRAM-chip temperatures as signed Q8.8 values; the aggregate memory temperature is the maximum valid chip reading. A v1 compatibility retry exposes one memory reading as chip 0. Voltage is decoded from microvolts. No LACT socket or daemon. |
+| GPU | Supplementary hardware sensors | GPU-associated hwmon sysfs | Read labelled temperature, fan and average-power inputs associated with the selected PCI device. |
+
+The NVAPI thermal/voltage query interface is currently validated against the machine's NVIDIA driver and GPU. Unsupported readings remain unavailable; no temperature or voltage is inferred from another metric. PCIe endpoint/upstream-bridge properties and NVAPI/hwmon availability are published as scalar metrics so each value retains the common metric envelope.
 
 The original collection algorithms are implemented in one unified module per device. The original collector-owned scheduling loops are not retained; the central scheduler owns all deadlines and execution capacity.

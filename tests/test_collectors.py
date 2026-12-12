@@ -9,7 +9,7 @@ from core.registry import get_collector, registered_collectors
 class CollectorTests(unittest.TestCase):
     def test_only_one_registered_entrypoint_per_device(self):
         self.assertEqual(set(registered_collectors()), {
-            "cpu.collect_metric", "memory.collect_metric", "disk.collect_metric",
+            "cpu.collect_metric", "memory.collect_metric", "disk.collect_metric", "gpu.collect_metric",
         })
 
     def test_cpu_identity_from_fixture(self):

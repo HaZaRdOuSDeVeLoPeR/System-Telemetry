@@ -4,7 +4,7 @@ A machine-focused, Linux system-wide hardware telemetry service. The scheduler o
 
 ## Current implementation
 
-CPU, memory, and NVMe-backed disk telemetry are implemented in one unified module per device. Their collection algorithms are migrated from the original System-Telemetry-Telegraf integrations. The central scheduler exclusively owns job timing, execution, subprocess supervision, and cache publication. GPU, network, graphics, and broader motherboard integrations remain planned.
+CPU, memory, NVMe-backed disk, and NVIDIA GPU telemetry are implemented in one unified module per device. GPU telemetry includes NVML metrics, NVAPI core/hotspot and six VRAM-chip temperatures, and scalar PCIe topology/sensor-status metrics. Their collection algorithms are migrated from the original System-Telemetry-Telegraf integrations. The central scheduler exclusively owns job timing, execution, subprocess supervision, and cache publication. Network, graphics, and broader motherboard integrations remain planned.
 
 ## Quick start
 
@@ -21,6 +21,7 @@ The service runs as root because some hardware interfaces require elevated acces
 - `cpu-telemetry.json`
 - `memory-telemetry.json`
 - `disk-telemetry.json`
+- `gpu-telemetry.json`
 
 Each cache is replaced atomically. Consumers see either the previous complete JSON document or the new complete document, never a partially written file. The full memory-controller snapshot, including UMC timings and PM-table values, is collected hourly; the six PM-table voltage/clock readings are also refreshed independently every three seconds.
 

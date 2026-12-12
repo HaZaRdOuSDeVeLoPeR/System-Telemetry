@@ -24,3 +24,12 @@
 - Read Raphael SMN registers through the documented sysfs mailbox protocol and separate the hourly full controller snapshot from the six three-second PM-table readings.
 - Measure job timeouts from actual worker start rather than executor submission, excluding queue wait time.
 - Validate collector registrations before installation and preserve the volatile runtime cache when the service is stopped or uninstalled.
+
+## 3.0.2 — Added Comprehensive GPU Telemetry using NvML and NvAPI Library
+
+- Add a unified NVIDIA GPU collector using direct NVML, NVIDIA NVAPI sensor queries, and PCI sysfs; no LACT daemon or `nvidia-smi` subprocess is required.
+- Restore the v2.7.0 GPU metric catalogue, including GPU/memory utilization, clocks, VRAM reserved memory, power/energy/limits, fan telemetry, encoder/decoder utilization, PCIe link and throughput, throttle reasons, hardware sensors, and device inventory.
+- Collect GPU core voltage, hotspot temperature, and memory temperature through the NVIDIA driver-provided NVAPI query interface where supported.
+- Publish PCIe topology and sensor availability as individual scalar metrics instead of large nested JSON values; remove retired aggregate cache entries during migration, expose all six NVAPI VRAM-chip temperatures, and define memory temperature as the maximum valid chip reading.
+- Decode GPU clock-event reasons using NVML's event-reason API and publish human-readable labels instead of the raw mask and generic `All` flag.
+- Separate fast GPU telemetry, slower VRAM/fan readings, NVAPI/hwmon sensors, static inventory, and expensive PCIe throughput into independently scheduled jobs.

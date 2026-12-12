@@ -85,6 +85,27 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(record["job"], "temperature")
             self.assertNotIn("jobs", data)
 
+    def test_retired_gpu_aggregate_metrics_are_removed_during_cache_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "gpu-telemetry.json").write_text(json.dumps({
+                "schema_version": 1,
+                "device": "gpu",
+                "updated_at": 10.0,
+                "metrics": {
+                    "gpu.pcie": {"value": {"bus_id": "0000:01:00.0"}, "unit": "json", "source": "pci_sysfs", "collected_at": 9.0, "stale": False, "job": "identity"},
+                    "gpu.sensor_status": {"value": {"nvapi_available": True}, "unit": "json", "source": "nvapi", "collected_at": 9.0, "stale": False, "job": "sensors"},
+                    "gpu.pcie.bus_id": {"value": "0000:01:00.0", "unit": "text", "source": "pci_sysfs", "collected_at": 9.0, "stale": False, "job": "identity"},
+                },
+            }))
+            cache = CacheManager(root)
+            cache.publish("gpu", {"gpu.temperature_c": Metric(36, "°C", "nvml")}, job="telemetry")
+            data = json.loads((root / "gpu-telemetry.json").read_text())
+            self.assertNotIn("gpu.pcie", data["metrics"])
+            self.assertNotIn("gpu.sensor_status", data["metrics"])
+            self.assertIn("gpu.pcie.bus_id", data["metrics"])
+            self.assertIn("gpu.temperature_c", data["metrics"])
+
     def test_batch_coalesces_multiple_metric_updates_to_one_atomic_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = CacheManager(Path(tmp))
