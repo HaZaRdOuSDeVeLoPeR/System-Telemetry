@@ -18,8 +18,8 @@ scheduler.json + devices/*.json
        result validation
              |
        CacheManager
-       /     |      |      \
-    cpu  memory  disk    gpu JSON caches
+       /     |      |      |        |          \
+    cpu  memory  disk    gpu   graphics   development caches
 ```
 
 ## 2. Scheduling model
@@ -44,12 +44,14 @@ Metric names use a hierarchical `device.*` namespace. A metric record contains `
 - `/run/system-telemetry/memory-telemetry.json`
 - `/run/system-telemetry/disk-telemetry.json`
 - `/run/system-telemetry/gpu-telemetry.json`
+- `/run/system-telemetry/graphics-telemetry.json`
+- `/run/system-telemetry/development-telemetry.json`
 
 The scheduler is the only cache writer. `CacheManager` serializes each device document to a uniquely named temporary file in the same directory, flushes the userspace stream, applies the target mode, and calls `os.replace()`. The rename is atomic because the temporary and destination files share a filesystem. `fsync()` is intentionally omitted: this guarantees atomic visibility, not persistence through sudden power loss. A failed collection marks the affected metrics stale but does not erase the last successful metric value or its collection timestamp.
 
 ## 5. Collection source policy
 
-Source selection is an implementation-time research workflow, not a runtime fallback chain. For each metric, investigate device files first, then ioctl, native shared libraries, and CLI utilities. Select and document exactly one source for that metric. The unified `collectors/cpu.py`, `collectors/memory.py`, `collectors/disk.py`, and `collectors/gpu.py` modules preserve the relevant collection algorithms and metric catalogues while executing synchronously under the central scheduler. There is one registered entry point per device module; no parallel collection implementation or device-owned scheduler is used. See [SOURCE_SELECTION.md](docs/SOURCE_SELECTION.md) for the metric-by-metric decisions.
+Source selection is an implementation-time research workflow, not a runtime fallback chain. For each metric, investigate device files first, then ioctl, native shared libraries, and CLI utilities. Select and document exactly one source for that metric. The unified `collectors/cpu.py`, `collectors/memory.py`, `collectors/disk.py`, `collectors/gpu.py`, `collectors/graphics.py`, and `collectors/development.py` modules preserve the relevant collection algorithms and metric catalogues while executing under the central scheduler. There is one registered entry point per collector module; no device-owned scheduler is used. See [SOURCE_SELECTION.md](docs/SOURCE_SELECTION.md) for the metric-by-metric decisions.
 
 ## 6. Current collectors
 
@@ -148,6 +150,38 @@ NVAPI thermal temperatures are decoded from signed Q8.8 values; the core-voltage
 
 The optional Python binding is `nvidia-ml-py` (`pynvml` import). The NVIDIA driver must provide `libnvidia-ml.so.1` and `libnvidia-api.so.1`. LACT is not used; no LACT installation, service, socket, or package is required.
 
+
+### Graphics stack
+
+The graphics inventory preserves the v2.7.0 discovery behavior and metric groups. It runs as `graphics.inventory` once per hour with `execution: "process"`. The existing generic process supervisor launches `core.process_worker`; no graphics-specific worker, executor, or scheduler is added. The disposable process initializes and tears down the graphics APIs, then exits so driver/context state and library mappings do not remain in the long-lived service.
+
+The collector probes:
+
+- Vulkan loader version and physical-device identity/API versions through `libvulkan.so.1`.
+- Headless OpenGL through an EGL device display/context and `libOpenGL.so.0`, matching the selected NVIDIA GPU by PCI BDF when NVML is available.
+- OpenCL platforms and devices through `libOpenCL.so.1`.
+- VA-API driver/profile/entrypoint support through the v2.7.0 `vainfo --display drm --device` probe.
+- FFmpeg's compiled-in encoder and decoder lists through `ffmpeg -hide_banner -encoders` and `ffmpeg -hide_banner -decoders`.
+
+FFmpeg enumeration is intentionally retained rather than replaced with a partial NVML utilization query: NVML encoder/decoder utilization reports current engine activity, not the installed codec implementation catalogue. The FFmpeg commands run only in the isolated hourly graphics process. Even a roughly 400 ms collection therefore contributes negligible average CPU time and cannot retain graphics contexts in the daemon. The FFmpeg result describes codecs compiled into that FFmpeg build; it does not prove that a specific device can successfully encode/decode a stream at runtime.
+
+| Metric ID | Unit | Description |
+|---|---|---|
+| `graphics.vulkan` | json | Loader version and enumerated physical devices |
+| `graphics.opengl` | json | Headless OpenGL version/vendor/renderer and EGL device identity |
+| `graphics.opencl` | json | OpenCL platforms and device versions/types/memory |
+| `graphics.video.vaapi` | json | VA-API driver and supported profile/entrypoint pairs |
+| `graphics.video.ffmpeg` | json | FFmpeg compiled-in encoder and decoder names |
+| `graphics.collection_timings_ms` | json | Per-API and total collection durations |
+
+The process job has a 20-second supervisor timeout; individual video capability commands are bounded separately. Missing APIs or utilities are represented as unavailable results rather than preventing other graphics probes from running.
+
+### Development stack
+
+The development inventory runs as `development.inventory` once per hour in the shared thread pool. It invokes a fixed allowlist of local version commands using argument arrays (never a shell), with a per-command timeout. Executables are resolved through the systemd service process `PATH`; binaries available only in an interactive user shell or a user home directory protected by systemd will not be discovered unless the service environment is explicitly configured. It does not install packages, invoke package-manager update operations, start services, or intentionally access the network. A missing executable is represented by `available: false`; a present executable that times out or returns an error retains its path and records a bounded error message.
+
+The catalogue covers Clang/GCC/G++, Rust, Go, Zig, Swift, Python and its common environment tools, Java/Javac/Maven/Gradle, Node/npm/pnpm/Yarn/Bun/Deno, Ruby/Perl/PHP/Composer, .NET, R, Julia, CMake/Ninja/Meson/Make, Git, VS Code/VSCodium, Docker/Podman, Kubernetes client, Terraform, and Ansible. Each tool is represented as a grouped `development.<tool>` object with `available`, `version`, and `path` properties; an `error` property is included only when a discovered executable cannot provide a version. Each property retains its own metric metadata (`value`, `unit`, `source`, `collected_at`, `stale`, and `job` when available). The inventory is a complete snapshot, so a successful refresh replaces the previous development inventory and removes properties no longer emitted by the collector.
+
 ## 8. Installation and service
 
 `install.sh` installs the program under `/usr/lib/system-telemetry`, replaces the configuration tree under `/etc/system-telemetry`, installs one systemd unit, and enables the service. The service creates `/run/system-telemetry` through `RuntimeDirectory` and starts at boot. The installer performs a clean replacement of the installed program and shipped configuration. Back up `/etc/system-telemetry` before upgrading if you have customized job settings; restore or merge those settings into the new device configuration files after installation.
@@ -161,7 +195,7 @@ Run configuration validation with `python telemetry.py --check-config` and unit 
 Current limitations:
 
 - No live configuration reload.
-- Network, graphics, and general motherboard collectors remain future integrations.
+- Network and general motherboard collectors remain future integrations.
 - CPU utilization, energy-derived power, and DRAM bandwidth require successive samples before rates can be published.
 - Ryzen SMU/UMC register decoding is generation-specific; the current implementation targets the Raphael layout used by this machine.
 - Thread-mode timeouts cannot forcibly terminate a blocked Python thread.

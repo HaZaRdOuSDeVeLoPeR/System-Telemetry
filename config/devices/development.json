@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "device": "development",
+  "jobs": [
+    {
+      "name": "inventory",
+      "collector": "development.collect_metric",
+      "enabled": true,
+      "interval_ms": 3600000,
+      "timeout_ms": 60000,
+      "execution": "thread",
+      "priority": 80,
+      "settings": {
+        "command_timeout_ms": 2000
+      }
+    }
+  ]
+}

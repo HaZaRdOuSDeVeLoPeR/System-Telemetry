@@ -4,7 +4,7 @@ A machine-focused, Linux system-wide hardware telemetry service. The scheduler o
 
 ## Current implementation
 
-CPU, memory, NVMe-backed disk, and NVIDIA GPU telemetry are implemented in one unified module per device. GPU telemetry includes NVML metrics, NVAPI core/hotspot and six VRAM-chip temperatures, and scalar PCIe topology/sensor-status metrics. Their collection algorithms are migrated from the original System-Telemetry-Telegraf integrations. The central scheduler exclusively owns job timing, execution, subprocess supervision, and cache publication. Network, graphics, and broader motherboard integrations remain planned.
+CPU, memory, NVMe-backed disk, NVIDIA GPU, graphics-stack, and development-tool telemetry are implemented as unified collectors. GPU telemetry includes NVML metrics, NVAPI core/hotspot and six VRAM-chip temperatures, and scalar PCIe topology/sensor-status metrics. Graphics inventory probes Vulkan, headless EGL/OpenGL, OpenCL, VA-API, and FFmpeg encoder/decoder capabilities in a disposable subprocess. Development inventory records versions and executable paths for a curated set of compilers, runtimes, build tools, editors, and container tools using bounded version-only commands in the shared thread pool. The central scheduler exclusively owns job timing, execution, subprocess supervision, and cache publication.
 
 ## Quick start
 
@@ -22,6 +22,8 @@ The service runs as root because some hardware interfaces require elevated acces
 - `memory-telemetry.json`
 - `disk-telemetry.json`
 - `gpu-telemetry.json`
+- `graphics-telemetry.json`
+- `development-telemetry.json`
 
 Each cache is replaced atomically. Consumers see either the previous complete JSON document or the new complete document, never a partially written file. The full memory-controller snapshot, including UMC timings and PM-table values, is collected hourly; the six PM-table voltage/clock readings are also refreshed independently every three seconds.
 

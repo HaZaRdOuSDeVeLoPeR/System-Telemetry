@@ -32,9 +32,18 @@ Source selection is an implementation-time research workflow, not a runtime fall
 | GPU | Energy and power limit | NVML | Total energy is converted from millijoules to joules; power draw and enforced power limit are converted from milliwatts to watts. |
 | GPU | Fan and video engines | NVML | Fan percentage, versioned fan RPM, and NVENC/NVDEC utilization. |
 | GPU | PCIe link and throughput | NVML | Current/system/GPU maximum link generation and width; RX/TX throughput is isolated in a 60-second job because each API query incurs an approximately 20 ms sampling interval on this driver. |
-| GPU | Clock-throttle reasons | NVML | Preserve the raw bitmask and decode active reason flags, including the normal `GpuIdle` state. |
+| GPU | Clock-throttle reasons | NVML current clock-event reason API | Decode the event bitmask into explicit human-readable labels; omit the generic `All` flag and report `None` when no event reason is active. |
 | GPU | Hotspot, per-chip VRAM temperature and core voltage | NVIDIA NVAPI (`libnvidia-api.so.1`) | Thermal v2 returns core, hotspot, and six VRAM-chip temperatures as signed Q8.8 values; the aggregate memory temperature is the maximum valid chip reading. A v1 compatibility retry exposes one memory reading as chip 0. Voltage is decoded from microvolts. No LACT socket or daemon. |
 | GPU | Supplementary hardware sensors | GPU-associated hwmon sysfs | Read labelled temperature, fan and average-power inputs associated with the selected PCI device. |
+
+| Domain | Metric group | Selected interface | Notes |
+|---|---|---|---|
+| Graphics | Vulkan inventory | `libvulkan.so.1` | Enumerates loader version and physical devices inside a disposable process. |
+| Graphics | OpenGL inventory | EGL device platform + `libOpenGL.so.0` | Creates a headless context and queries version/vendor/renderer; matches the selected NVIDIA device by PCI BDF when available. |
+| Graphics | OpenCL inventory | `libOpenCL.so.1` | Enumerates platforms and devices without creating compute contexts. |
+| Graphics | VA-API capabilities | `vainfo --display drm --device` | Preserves the v2.7.0 profile/entrypoint catalogue; command runs only in the isolated hourly graphics process. |
+| Graphics | Encoder/decoder catalogue | FFmpeg `-encoders` and `-decoders` | Reports compiled-in FFmpeg implementations, not runtime device validation; retained because NVML utilization is not a codec capability catalogue. |
+| Development | Local tool versions | Fixed argv-based `--version`/equivalent commands resolved through `PATH` | One-hour inventory of installed compilers, language runtimes, build tools, editors, and container/deployment clients; bounded per-command timeout, no shell. |
 
 The NVAPI thermal/voltage query interface is currently validated against the machine's NVIDIA driver and GPU. Unsupported readings remain unavailable; no temperature or voltage is inferred from another metric. PCIe endpoint/upstream-bridge properties and NVAPI/hwmon availability are published as scalar metrics so each value retains the common metric envelope.
 

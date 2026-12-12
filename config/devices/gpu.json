@@ -58,7 +58,7 @@
       "name": "pcie_throughput",
       "collector": "gpu.collect_metric",
       "enabled": true,
-      "interval_ms": 3000,
+      "interval_ms": 5000,
       "timeout_ms": 3000,
       "priority": 60,
       "settings": {

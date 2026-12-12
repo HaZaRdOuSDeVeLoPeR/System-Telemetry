@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "device": "graphics",
+  "jobs": [
+    {
+      "name": "inventory",
+      "collector": "graphics.collect_metric",
+      "enabled": true,
+      "interval_ms": 3600000,
+      "timeout_ms": 20000,
+      "execution": "process",
+      "priority": 80,
+      "settings": {
+        "timeout_ms": 12000,
+        "gpu_index": 0,
+        "vaapi_device": "/dev/dri/renderD128"
+      }
+    }
+  ]
+}

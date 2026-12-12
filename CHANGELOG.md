@@ -33,3 +33,10 @@
 - Publish PCIe topology and sensor availability as individual scalar metrics instead of large nested JSON values; remove retired aggregate cache entries during migration, expose all six NVAPI VRAM-chip temperatures, and define memory temperature as the maximum valid chip reading.
 - Decode GPU clock-event reasons using NVML's event-reason API and publish human-readable labels instead of the raw mask and generic `All` flag.
 - Separate fast GPU telemetry, slower VRAM/fan readings, NVAPI/hwmon sensors, static inventory, and expensive PCIe throughput into independently scheduled jobs.
+
+## 3.0.3 — Added Graphics and Development Stack Availability Logging
+
+- Add hourly graphics-stack discovery for Vulkan, headless EGL/OpenGL, OpenCL, VA-API, and FFmpeg encoder/decoder catalogues, isolated in the existing supervised subprocess execution mode.
+- Add hourly development-stack inventory for common compilers, runtimes, package/build tools, editors, and container/deployment clients using bounded version-only commands in the shared thread pool.
+- Resolve Visual Studio Code versions through installed package metadata without launching the editor as root.
+- Group development-tool cache properties under per-tool objects, preserving metric metadata and migrating legacy flat entries.

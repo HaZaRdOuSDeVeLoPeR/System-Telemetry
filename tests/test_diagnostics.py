@@ -56,7 +56,10 @@ class DiagnosticsTests(unittest.TestCase):
             scheduler = self._make_scheduler(root, True)
             try:
                 scheduler._schedule_due(time.monotonic())
-                next(iter(scheduler.running.values())).future.result(timeout=5)
+                future = next(iter(scheduler.running.values())).future
+                self.assertIsNotNone(future)
+                if future is not None:
+                    future.result(timeout=5)
                 scheduler._completed()
                 diagnostics = json.loads((root / "run/diagnostics.json").read_text())
                 self.assertEqual(diagnostics["jobs"]["cpu.identity"]["success_total"], 1)
@@ -72,7 +75,10 @@ class DiagnosticsTests(unittest.TestCase):
             scheduler = self._make_scheduler(root, False)
             try:
                 scheduler._schedule_due(time.monotonic())
-                next(iter(scheduler.running.values())).future.result(timeout=5)
+                future = next(iter(scheduler.running.values())).future
+                self.assertIsNotNone(future)
+                if future is not None:
+                    future.result(timeout=5)
                 scheduler._completed()
                 self.assertFalse((root / "run/diagnostics.json").exists())
                 device_cache = json.loads((root / "run/cpu-telemetry.json").read_text())
@@ -80,6 +86,7 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertTrue(all(not record["stale"] for record in device_cache["metrics"].values()))
             finally:
                 scheduler.executor.shutdown()
+
 
     def test_enabled_diagnostics_are_written_separately(self):
         with tempfile.TemporaryDirectory() as tmp:

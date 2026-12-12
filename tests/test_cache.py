@@ -106,6 +106,84 @@ class CacheTests(unittest.TestCase):
             self.assertIn("gpu.pcie.bus_id", data["metrics"])
             self.assertIn("gpu.temperature_c", data["metrics"])
 
+    def test_development_metrics_are_grouped_with_full_property_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = CacheManager(Path(tmp))
+            cache.publish("development", {
+                "development.vscode.available": Metric(True, "bool", "PATH"),
+                "development.vscode.version": Metric("1.150.0-1", "text", "package-manager"),
+                "development.vscode.path": Metric("/usr/bin/code", "text", "PATH"),
+            }, collected_at=123.0, job="inventory")
+
+            data = json.loads((Path(tmp) / "development-telemetry.json").read_text())
+            vscode = data["metrics"]["development.vscode"]
+            self.assertEqual(set(vscode), {"available", "version", "path"})
+            self.assertEqual(vscode["version"]["value"], "1.150.0-1")
+            self.assertEqual(vscode["version"]["source"], "package-manager")
+            self.assertEqual(vscode["version"]["collected_at"], 123.0)
+            self.assertFalse(vscode["version"]["stale"])
+            self.assertEqual(vscode["version"]["job"], "inventory")
+
+    def test_development_snapshot_replaces_obsolete_properties(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = CacheManager(Path(tmp))
+            cache.publish("development", {
+                "development.vscode.available": Metric(True, "bool", "PATH"),
+                "development.vscode.version": Metric(None, "text", "package-manager"),
+                "development.vscode.error": Metric("old launcher failure", "text", "version-command"),
+            }, job="inventory")
+            cache.publish("development", {
+                "development.vscode.available": Metric(True, "bool", "PATH"),
+                "development.vscode.version": Metric("1.150.0-1", "text", "package-manager"),
+                "development.vscode.path": Metric("/usr/bin/code", "text", "PATH"),
+            }, job="inventory")
+
+            data = json.loads((Path(tmp) / "development-telemetry.json").read_text())
+            vscode = data["metrics"]["development.vscode"]
+            self.assertNotIn("error", vscode)
+            self.assertEqual(vscode["version"]["value"], "1.150.0-1")
+            self.assertFalse(vscode["version"]["stale"])
+
+    def test_legacy_development_cache_migrates_to_grouped_stale_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "development-telemetry.json").write_text(json.dumps({
+                "schema_version": 1,
+                "device": "development",
+                "updated_at": 10.0,
+                "metrics": {
+                    "development.vscode.available": {
+                        "value": True, "unit": "bool", "source": "PATH",
+                        "collected_at": 9.0, "stale": False, "job": "inventory",
+                    },
+                    "development.vscode.error": {
+                        "value": "exit status 1", "unit": "text", "source": "version-command",
+                        "collected_at": 8.0, "stale": False, "job": "inventory",
+                    },
+                },
+            }))
+            cache = CacheManager(root)
+            cache.publish_failure("development", "inventory")
+            data = json.loads((root / "development-telemetry.json").read_text())
+            vscode = data["metrics"]["development.vscode"]
+            self.assertTrue(vscode["available"]["stale"])
+            self.assertTrue(vscode["error"]["stale"])
+            self.assertEqual(vscode["error"]["value"], "exit status 1")
+
+    def test_development_failure_marks_nested_inventory_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = CacheManager(Path(tmp))
+            cache.publish("development", {
+                "development.python3.available": Metric(True, "bool", "PATH"),
+                "development.python3.version": Metric("Python 3.14.2", "text", "version-command"),
+            }, collected_at=123.0, job="inventory")
+            cache.publish_failure("development", "inventory")
+            data = json.loads((Path(tmp) / "development-telemetry.json").read_text())
+            python = data["metrics"]["development.python3"]
+            self.assertTrue(python["available"]["stale"])
+            self.assertTrue(python["version"]["stale"])
+            self.assertEqual(python["version"]["collected_at"], 123.0)
+
     def test_batch_coalesces_multiple_metric_updates_to_one_atomic_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = CacheManager(Path(tmp))
